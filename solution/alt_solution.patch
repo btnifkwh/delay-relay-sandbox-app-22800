@@ -1,0 +1,511 @@
+--- a/starter/app/channel.py
++++ b/starter/app/channel.py
+@@ -1,20 +1,22 @@
+-"""Single-node message channel with immediate delivery only.
+-
+-This is the starting point for the feature task. Publishing makes a
+-message visible at once, a nack requeues it at once, one busy topic
+-can fill every poll round, nothing is written to disk, and there is
+-no dead-letter routing. The public interface below is the contract:
+-the finished feature keeps every signature and changes the behavior
+-to the semantics described in instruction.md.
++"""Delay relay channel, alternative implementation.
++
++Records are plain dictionaries, pending work sits in a heap ordered
++by due time, and persistence is an append-only snapshot log. The
++observable contract matches instruction.md exactly: delayed
++visibility, visibility timeout redelivery, deterministic backoff,
++dead letters with reason codes, per-topic round-robin quotas, and
++restart recovery without resurrection.
+ """
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass, field
++from dataclasses import dataclass
+ from typing import Any
+ 
+-from app.scheduler import PendingList
+-from app.store import MemoryStore
++from app.scheduler import HeapScheduler, backoff_delay
++from app.store import AppendLogStore
++
++Record = dict[str, Any]
+ 
+ 
+ @dataclass(frozen=True)
+@@ -41,23 +43,8 @@
+     dead_at: float
+ 
+ 
+-@dataclass
+-class _Record:
+-    message_id: str
+-    topic: str
+-    payload: str
+-    seq: int
+-    state: str = "pending"
+-    due_at: float = 0.0
+-    delivery_count: int = 0
+-    visibility_deadline: float = 0.0
+-    dead_reason: str = ""
+-    dead_at: float = 0.0
+-    extra: dict[str, Any] = field(default_factory=dict)
+-
+-
+ class DelayChannel:
+-    """Immediate-only channel. See instruction.md for the target."""
++    """Heap-scheduled delayed-delivery channel on a virtual clock."""
+ 
+     def __init__(
+         self,
+@@ -69,27 +56,29 @@
+         backoff_base: float = 2.0,
+         backoff_cap: float = 60.0,
+     ) -> None:
+-        self._store = MemoryStore(store_path)
+-        self._now = float(now)
+-        self._visibility_timeout = float(visibility_timeout)
+-        self._max_deliveries = int(max_deliveries)
+-        self._quota_per_topic = int(quota_per_topic)
+-        self._backoff_base = float(backoff_base)
+-        self._backoff_cap = float(backoff_cap)
+-        self._records: dict[str, _Record] = {}
+-        self._pending = PendingList()
++        self._store = AppendLogStore(store_path)
++        self._clock = float(now)
++        self._vt = float(visibility_timeout)
++        self._limit = int(max_deliveries)
++        self._quota = int(quota_per_topic)
++        self._base = float(backoff_base)
++        self._cap = float(backoff_cap)
++        self._by_id: dict[str, Record] = {}
++        self._heap = HeapScheduler()
+         self._seq = 0
+-        self._id_counter = 0
++        self._minted = 0
++        self._restore()
+ 
+     @property
+     def now(self) -> float:
+-        return self._now
++        return self._clock
+ 
+     def advance(self, seconds: float) -> float:
+         if seconds < 0:
+             raise ValueError("virtual clock only moves forward")
+-        self._now += float(seconds)
+-        return self._now
++        self._clock += float(seconds)
++        self._sweep_expired()
++        return self._clock
+ 
+     def publish(
+         self,
+@@ -102,21 +91,27 @@
+             raise ValueError("topic must not be empty")
+         if deliver_after < 0:
+             raise ValueError("deliver_after must not be negative")
+-        if message_id is not None and message_id in self._records:
++        if message_id is not None and message_id in self._by_id:
+             raise ValueError("duplicate message_id: " + message_id)
+         self._seq += 1
+         if message_id is None:
+-            self._id_counter += 1
+-            message_id = "msg-%06d" % self._id_counter
+-        record = _Record(
+-            message_id=message_id,
+-            topic=topic,
+-            payload=payload,
+-            seq=self._seq,
+-            due_at=self._now,
+-        )
+-        self._records[message_id] = record
+-        self._pending.add(message_id, record.due_at)
++            self._minted += 1
++            message_id = "msg-%06d" % self._minted
++        record: Record = {
++            "message_id": message_id,
++            "topic": topic,
++            "payload": payload,
++            "seq": self._seq,
++            "state": "pending",
++            "due_at": self._clock + float(deliver_after),
++            "delivery_count": 0,
++            "visibility_deadline": 0.0,
++            "dead_reason": "",
++            "dead_at": 0.0,
++        }
++        self._by_id[message_id] = record
++        self._heap.add(message_id, record["due_at"], record["seq"])
++        self._snapshot([record])
+         return message_id
+ 
+     def poll(
+@@ -124,69 +119,174 @@
+         max_messages: int = 10,
+         topics: list[str] | None = None,
+     ) -> list[Delivery]:
+-        deliveries: list[Delivery] = []
+-        for message_id in self._pending.due_ids(self._now):
+-            if len(deliveries) >= max_messages:
++        self._sweep_expired()
++        per_topic = self._collect_due(topics)
++        picked = self._fair_pick(per_topic, max_messages)
++        deliveries = [self._hand_out(record) for record in picked]
++        if deliveries:
++            self._snapshot(picked)
++        return deliveries
++
++    def _collect_due(self, topics: list[str] | None) -> dict[str, list[Record]]:
++        per_topic: dict[str, list[Record]] = {}
++        for message_id in self._heap.due_ids(self._clock):
++            record = self._by_id[message_id]
++            if record["state"] != "pending":
++                continue
++            if topics is not None and record["topic"] not in topics:
++                continue
++            per_topic.setdefault(record["topic"], []).append(record)
++        for queue in per_topic.values():
++            queue.sort(key=lambda item: (item["due_at"], item["seq"]))
++        return per_topic
++
++    def _fair_pick(
++        self, per_topic: dict[str, list[Record]], max_messages: int
++    ) -> list[Record]:
++        picked: list[Record] = []
++        offsets = {topic: 0 for topic in per_topic}
++        names = sorted(per_topic)
++        while len(picked) < max_messages:
++            moved = False
++            for topic in names:
++                if len(picked) >= max_messages:
++                    break
++                offset = offsets[topic]
++                if offset >= self._quota or offset >= len(per_topic[topic]):
++                    continue
++                picked.append(per_topic[topic][offset])
++                offsets[topic] = offset + 1
++                moved = True
++            if not moved:
+                 break
+-            record = self._records[message_id]
+-            if topics is not None and record.topic not in topics:
+-                continue
+-            deliveries.append(self._dispatch(record))
+-        return deliveries
+-
+-    def _dispatch(self, record: _Record) -> Delivery:
+-        self._pending.remove(record.message_id)
+-        record.state = "inflight"
+-        record.delivery_count += 1
+-        record.visibility_deadline = self._now + self._visibility_timeout
++        return picked
++
++    def _hand_out(self, record: Record) -> Delivery:
++        self._heap.remove(record["message_id"])
++        record["state"] = "inflight"
++        record["delivery_count"] += 1
++        record["visibility_deadline"] = self._clock + self._vt
+         return Delivery(
+-            message_id=record.message_id,
+-            topic=record.topic,
+-            payload=record.payload,
+-            delivery_count=record.delivery_count,
+-            due_at=record.due_at,
+-            visibility_deadline=record.visibility_deadline,
++            message_id=record["message_id"],
++            topic=record["topic"],
++            payload=record["payload"],
++            delivery_count=record["delivery_count"],
++            due_at=record["due_at"],
++            visibility_deadline=record["visibility_deadline"],
+         )
+ 
+     def ack(self, message_id: str) -> bool:
+-        record = self._records.get(message_id)
+-        if record is None or record.state != "inflight":
++        record = self._by_id.get(message_id)
++        if record is None or record["state"] != "inflight":
+             return False
+-        record.state = "acked"
++        record["state"] = "acked"
++        self._snapshot([record])
+         return True
+ 
+     def nack(self, message_id: str) -> bool:
+-        record = self._records.get(message_id)
+-        if record is None or record.state != "inflight":
++        record = self._by_id.get(message_id)
++        if record is None or record["state"] != "inflight":
+             return False
+-        record.state = "pending"
+-        record.due_at = self._now
+-        self._pending.add(message_id, record.due_at)
++        if record["delivery_count"] >= self._limit:
++            self._bury(record, "delivery_limit_exceeded")
++        else:
++            wait = backoff_delay(
++                message_id, record["delivery_count"], self._base, self._cap
++            )
++            record["state"] = "pending"
++            record["due_at"] = self._clock + wait
++            self._heap.add(message_id, record["due_at"], record["seq"])
++        self._snapshot([record])
+         return True
+ 
+     def cancel(self, message_id: str) -> bool:
+-        record = self._records.get(message_id)
+-        if record is None or record.state != "pending":
++        record = self._by_id.get(message_id)
++        if record is None or record["state"] not in ("pending", "inflight"):
+             return False
+-        record.state = "cancelled"
+-        self._pending.remove(message_id)
++        record["state"] = "cancelled"
++        self._heap.remove(message_id)
++        self._snapshot([record])
+         return True
+ 
+     def dead_letters(self, topic: str | None = None) -> list[DeadLetter]:
+-        return []
++        self._sweep_expired()
++        letters = [
++            DeadLetter(
++                message_id=record["message_id"],
++                topic=record["topic"],
++                payload=record["payload"],
++                reason_code=record["dead_reason"],
++                delivery_count=record["delivery_count"],
++                dead_at=record["dead_at"],
++            )
++            for record in self._by_id.values()
++            if record["state"] == "dead"
++            and (topic is None or record["topic"] == topic)
++        ]
++        letters.sort(key=lambda item: (item.dead_at, item.message_id))
++        return letters
+ 
+     def message_state(self, message_id: str) -> str | None:
+-        record = self._records.get(message_id)
+-        if record is None:
+-            return None
+-        return record.state
++        self._sweep_expired()
++        record = self._by_id.get(message_id)
++        return None if record is None else str(record["state"])
+ 
+     def stats(self) -> dict[str, int]:
++        self._sweep_expired()
+         counts = {"pending": 0, "inflight": 0, "acked": 0}
+-        counts.update({"cancelled": 0, "dead": 0, "total": len(self._records)})
+-        for record in self._records.values():
+-            counts[record.state] = counts.get(record.state, 0) + 1
++        counts.update({"cancelled": 0, "dead": 0, "total": len(self._by_id)})
++        for record in self._by_id.values():
++            counts[record["state"]] = counts.get(record["state"], 0) + 1
+         return counts
+ 
+     def close(self) -> None:
+-        return None
++        self._snapshot([])
++
++    def _sweep_expired(self) -> None:
++        changed: list[Record] = []
++        for record in list(self._by_id.values()):
++            if record["state"] != "inflight":
++                continue
++            if record["visibility_deadline"] > self._clock:
++                continue
++            changed.append(record)
++            if record["delivery_count"] >= self._limit:
++                self._bury(record, "visibility_timeout_exhausted")
++            else:
++                record["state"] = "pending"
++                record["due_at"] = record["visibility_deadline"]
++                self._heap.add(
++                    record["message_id"], record["due_at"], record["seq"]
++                )
++        if changed:
++            self._snapshot(changed)
++
++    def _bury(self, record: Record, reason: str) -> None:
++        record["state"] = "dead"
++        record["dead_reason"] = reason
++        record["dead_at"] = self._clock
++        self._heap.remove(record["message_id"])
++
++    def _snapshot(self, changed: list[Record]) -> None:
++        self._store.save(
++            {
++                "version": 1,
++                "seq": self._seq,
++                "id_counter": self._minted,
++                "records": changed,
++            }
++        )
++
++    def _restore(self) -> None:
++        state = self._store.load()
++        if not state:
++            return
++        self._seq = int(state.get("seq", 0))
++        self._minted = int(state.get("id_counter", 0))
++        for raw in state.get("records", []):
++            record = dict(raw)
++            self._by_id[record["message_id"]] = record
++            if record["state"] == "pending":
++                self._heap.add(
++                    record["message_id"], record["due_at"], record["seq"]
++                )
+--- a/starter/app/scheduler.py
++++ b/starter/app/scheduler.py
+@@ -1,42 +1,53 @@
+-"""Scheduling helpers for the delay relay channel.
++"""Heap scheduler and deterministic retry backoff (alternative).
+ 
+-Starter state: the channel only knows immediate delivery, so the
+-backoff helper returns zero and the pending list is a plain scan.
+-The feature work replaces this with a real delayed scheduler while
+-keeping the public helper signature stable.
++Pending work lives in a binary heap ordered by due time then publish
++sequence, with lazy deletion for cancelled entries. The backoff
++contract is the same capped exponential with hash-derived jitter,
++computed here from a crc32 of the message id and attempt.
+ """
+ 
+ from __future__ import annotations
+ 
++import heapq
++import zlib
++
+ 
+ def backoff_delay(message_id: str, attempt: int, base: float, cap: float) -> float:
+-    """Return the retry delay in seconds for a failed delivery.
+-
+-    Contract for the finished feature: the delay grows exponentially
+-    with ``attempt`` (starting at 1), is capped at ``cap``, and adds a
+-    deterministic jitter derived from ``message_id`` and ``attempt``
+-    so the same inputs always produce the same delay. The starter
+-    returns zero because retries are immediate today.
+-    """
+-    return 0.0
++    """Return the capped exponential delay plus deterministic jitter."""
++    if attempt < 1:
++        raise ValueError("attempt starts at 1")
++    exponential = base * (2 ** (attempt - 1))
++    if exponential > cap:
++        exponential = cap
++    seed = zlib.crc32(("%s#%d" % (message_id, attempt)).encode("utf-8"))
++    fraction = (seed % 100000) / 100000.0
++    return exponential + fraction * base / 2.0
+ 
+ 
+-class PendingList:
+-    """Insertion ordered list of message ids waiting for delivery."""
++class HeapScheduler:
++    """Min-heap of (due_at, seq, message_id) with lazy removal."""
+ 
+     def __init__(self) -> None:
+-        self._ids: list[str] = []
++        self._heap: list[tuple[float, int, str]] = []
++        self._live: dict[str, float] = {}
+ 
+-    def add(self, message_id: str, due_at: float) -> None:
+-        if message_id not in self._ids:
+-            self._ids.append(message_id)
++    def add(self, message_id: str, due_at: float, seq: int = 0) -> None:
++        self._live[message_id] = due_at
++        heapq.heappush(self._heap, (due_at, seq, message_id))
+ 
+     def remove(self, message_id: str) -> None:
+-        if message_id in self._ids:
+-            self._ids.remove(message_id)
++        self._live.pop(message_id, None)
+ 
+     def due_ids(self, now: float) -> list[str]:
+-        return list(self._ids)
++        found: dict[str, tuple[float, int]] = {}
++        for due_at, seq, message_id in self._heap:
++            if due_at > now:
++                continue
++            if self._live.get(message_id) != due_at:
++                continue
++            found[message_id] = (due_at, seq)
++        ordered = sorted(found.items(), key=lambda item: item[1])
++        return [message_id for message_id, _key in ordered]
+ 
+     def __len__(self) -> int:
+-        return len(self._ids)
++        return len(self._live)
+--- a/starter/app/store.py
++++ b/starter/app/store.py
+@@ -1,25 +1,58 @@
+-"""Persistence ledger for the delay relay channel.
++"""Append-log store (alternative persistence layout).
+ 
+-Starter state: state lives only in process memory. A restart loses
+-delayed and in-flight messages, which is one of the gaps the feature
+-work has to close. The finished store must survive process restarts
+-using only the Python standard library.
++Each state change appends one JSON line holding only the records
++that changed, plus the counters. Recovery replays the log and
++merges records by message id, so a torn final line from a crash is
++simply skipped. Tombstones for acked and cancelled messages ride
++along as ordinary record updates.
+ """
+ 
+ from __future__ import annotations
+ 
++import json
++from pathlib import Path
+ from typing import Any
+ 
+ 
+-class MemoryStore:
+-    """In-process ledger with the save and load shape of a real store."""
++class AppendLogStore:
++    """JSON-lines delta log, merged by message id on recovery."""
+ 
+     def __init__(self, path: str | None = None) -> None:
+         self.path = path
+-        self._state: dict[str, Any] | None = None
+ 
+     def load(self) -> dict[str, Any] | None:
+-        return self._state
++        if self.path is None:
++            return None
++        target = Path(self.path)
++        if not target.exists():
++            return None
++        merged: dict[str, Any] = {"seq": 0, "id_counter": 0, "records": {}}
++        found = False
++        for line in target.read_text(encoding="utf-8").splitlines():
++            if not line.strip():
++                continue
++            try:
++                entry = json.loads(line)
++            except ValueError:
++                continue
++            found = True
++            merged["seq"] = entry.get("seq", merged["seq"])
++            merged["id_counter"] = entry.get("id_counter", merged["id_counter"])
++            for record in entry.get("records", []):
++                merged["records"][record["message_id"]] = record
++        if not found:
++            return None
++        return {
++            "seq": merged["seq"],
++            "id_counter": merged["id_counter"],
++            "records": list(merged["records"].values()),
++        }
+ 
+     def save(self, state: dict[str, Any]) -> None:
+-        self._state = state
++        if self.path is None:
++            return
++        target = Path(self.path)
++        target.parent.mkdir(parents=True, exist_ok=True)
++        line = json.dumps(state, sort_keys=True, separators=(",", ":"))
++        with open(target, "a", encoding="utf-8") as handle:
++            handle.write(line + "\n")

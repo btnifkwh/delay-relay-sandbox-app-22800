@@ -1,0 +1,465 @@
+--- a/starter/app/channel.py
++++ b/starter/app/channel.py
+@@ -1,20 +1,24 @@
+-"""Single-node message channel with immediate delivery only.
+-
+-This is the starting point for the feature task. Publishing makes a
+-message visible at once, a nack requeues it at once, one busy topic
+-can fill every poll round, nothing is written to disk, and there is
+-no dead-letter routing. The public interface below is the contract:
+-the finished feature keeps every signature and changes the behavior
+-to the semantics described in instruction.md.
++"""Delay relay channel: delayed delivery with fair, durable retries.
++
++One virtual clock drives every timer. Delayed and backing-off
++messages wait in a timing wheel until their due time, inflight
++messages carry a visibility deadline, exhausted messages route to
++the dead-letter queue with a reason code, each poll round caps any
++single topic at its quota while topics take turns, and the SQLite
++ledger makes delayed, inflight, and dead state survive restarts
++without resurrecting acked or cancelled messages.
+ """
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass, field
++from dataclasses import dataclass
+ from typing import Any
+ 
+-from app.scheduler import PendingList
+-from app.store import MemoryStore
++from app.scheduler import TimingWheel, backoff_delay
++from app.store import SqliteLedgerStore
++
++REASON_NACK_LIMIT = "delivery_limit_exceeded"
++REASON_VISIBILITY_LIMIT = "visibility_timeout_exhausted"
+ 
+ 
+ @dataclass(frozen=True)
+@@ -53,11 +57,10 @@
+     visibility_deadline: float = 0.0
+     dead_reason: str = ""
+     dead_at: float = 0.0
+-    extra: dict[str, Any] = field(default_factory=dict)
+ 
+ 
+ class DelayChannel:
+-    """Immediate-only channel. See instruction.md for the target."""
++    """Durable delayed-delivery channel on a virtual clock."""
+ 
+     def __init__(
+         self,
+@@ -69,7 +72,7 @@
+         backoff_base: float = 2.0,
+         backoff_cap: float = 60.0,
+     ) -> None:
+-        self._store = MemoryStore(store_path)
++        self._store = SqliteLedgerStore(store_path)
+         self._now = float(now)
+         self._visibility_timeout = float(visibility_timeout)
+         self._max_deliveries = int(max_deliveries)
+@@ -77,9 +80,10 @@
+         self._backoff_base = float(backoff_base)
+         self._backoff_cap = float(backoff_cap)
+         self._records: dict[str, _Record] = {}
+-        self._pending = PendingList()
++        self._wheel = TimingWheel()
+         self._seq = 0
+         self._id_counter = 0
++        self._recover()
+ 
+     @property
+     def now(self) -> float:
+@@ -89,6 +93,7 @@
+         if seconds < 0:
+             raise ValueError("virtual clock only moves forward")
+         self._now += float(seconds)
++        self._expire_inflight()
+         return self._now
+ 
+     def publish(
+@@ -113,10 +118,11 @@
+             topic=topic,
+             payload=payload,
+             seq=self._seq,
+-            due_at=self._now,
++            due_at=self._now + float(deliver_after),
+         )
+         self._records[message_id] = record
+-        self._pending.add(message_id, record.due_at)
++        self._wheel.add(message_id, record.due_at)
++        self._persist([record])
+         return message_id
+ 
+     def poll(
+@@ -124,18 +130,51 @@
+         max_messages: int = 10,
+         topics: list[str] | None = None,
+     ) -> list[Delivery]:
+-        deliveries: list[Delivery] = []
+-        for message_id in self._pending.due_ids(self._now):
+-            if len(deliveries) >= max_messages:
+-                break
++        self._expire_inflight()
++        queues = self._due_queues(topics)
++        chosen = self._round_robin(queues, max_messages)
++        deliveries = [self._dispatch(record) for record in chosen]
++        if deliveries:
++            self._persist(chosen)
++        return deliveries
++
++    def _due_queues(self, topics: list[str] | None) -> dict[str, list[_Record]]:
++        queues: dict[str, list[_Record]] = {}
++        for message_id in self._wheel.due_ids(self._now):
+             record = self._records[message_id]
++            if record.state != "pending" or record.due_at > self._now:
++                continue
+             if topics is not None and record.topic not in topics:
+                 continue
+-            deliveries.append(self._dispatch(record))
+-        return deliveries
++            queues.setdefault(record.topic, []).append(record)
++        for queue in queues.values():
++            queue.sort(key=lambda item: (item.due_at, item.seq))
++        return queues
++
++    def _round_robin(
++        self, queues: dict[str, list[_Record]], max_messages: int
++    ) -> list[_Record]:
++        chosen: list[_Record] = []
++        taken: dict[str, int] = {topic: 0 for topic in queues}
++        order = sorted(queues)
++        while len(chosen) < max_messages:
++            progressed = False
++            for topic in order:
++                if len(chosen) >= max_messages:
++                    break
++                if taken[topic] >= self._quota_per_topic:
++                    continue
++                if taken[topic] >= len(queues[topic]):
++                    continue
++                chosen.append(queues[topic][taken[topic]])
++                taken[topic] += 1
++                progressed = True
++            if not progressed:
++                break
++        return chosen
+ 
+     def _dispatch(self, record: _Record) -> Delivery:
+-        self._pending.remove(record.message_id)
++        self._wheel.remove(record.message_id)
+         record.state = "inflight"
+         record.delivery_count += 1
+         record.visibility_deadline = self._now + self._visibility_timeout
+@@ -153,35 +192,64 @@
+         if record is None or record.state != "inflight":
+             return False
+         record.state = "acked"
++        self._persist([record])
+         return True
+ 
+     def nack(self, message_id: str) -> bool:
+         record = self._records.get(message_id)
+         if record is None or record.state != "inflight":
+             return False
+-        record.state = "pending"
+-        record.due_at = self._now
+-        self._pending.add(message_id, record.due_at)
++        if record.delivery_count >= self._max_deliveries:
++            self._route_dead(record, REASON_NACK_LIMIT)
++        else:
++            delay = backoff_delay(
++                message_id,
++                record.delivery_count,
++                self._backoff_base,
++                self._backoff_cap,
++            )
++            record.state = "pending"
++            record.due_at = self._now + delay
++            self._wheel.add(message_id, record.due_at)
++        self._persist([record])
+         return True
+ 
+     def cancel(self, message_id: str) -> bool:
+         record = self._records.get(message_id)
+-        if record is None or record.state != "pending":
++        if record is None or record.state not in ("pending", "inflight"):
+             return False
+         record.state = "cancelled"
+-        self._pending.remove(message_id)
++        self._wheel.remove(message_id)
++        self._persist([record])
+         return True
+ 
+     def dead_letters(self, topic: str | None = None) -> list[DeadLetter]:
+-        return []
++        self._expire_inflight()
++        letters = [
++            DeadLetter(
++                message_id=record.message_id,
++                topic=record.topic,
++                payload=record.payload,
++                reason_code=record.dead_reason,
++                delivery_count=record.delivery_count,
++                dead_at=record.dead_at,
++            )
++            for record in self._records.values()
++            if record.state == "dead"
++            and (topic is None or record.topic == topic)
++        ]
++        letters.sort(key=lambda item: (item.dead_at, item.message_id))
++        return letters
+ 
+     def message_state(self, message_id: str) -> str | None:
++        self._expire_inflight()
+         record = self._records.get(message_id)
+         if record is None:
+             return None
+         return record.state
+ 
+     def stats(self) -> dict[str, int]:
++        self._expire_inflight()
+         counts = {"pending": 0, "inflight": 0, "acked": 0}
+         counts.update({"cancelled": 0, "dead": 0, "total": len(self._records)})
+         for record in self._records.values():
+@@ -189,4 +257,72 @@
+         return counts
+ 
+     def close(self) -> None:
+-        return None
++        self._persist([])
++
++    def _expire_inflight(self) -> None:
++        changed: list[_Record] = []
++        for record in list(self._records.values()):
++            if record.state != "inflight":
++                continue
++            if record.visibility_deadline > self._now:
++                continue
++            changed.append(record)
++            if record.delivery_count >= self._max_deliveries:
++                self._route_dead(record, REASON_VISIBILITY_LIMIT)
++            else:
++                record.state = "pending"
++                record.due_at = record.visibility_deadline
++                self._wheel.add(record.message_id, record.due_at)
++        if changed:
++            self._persist(changed)
++
++    def _route_dead(self, record: _Record, reason: str) -> None:
++        record.state = "dead"
++        record.dead_reason = reason
++        record.dead_at = self._now
++        self._wheel.remove(record.message_id)
++
++    def _persist(self, changed: list[_Record]) -> None:
++        encoded = [self._encode(record) for record in changed]
++        self._store.save_records(encoded, self._seq, self._id_counter)
++
++    def _encode(self, record: _Record) -> dict[str, Any]:
++        return {
++            "message_id": record.message_id,
++            "topic": record.topic,
++            "payload": record.payload,
++            "seq": record.seq,
++            "state": record.state,
++            "due_at": record.due_at,
++            "delivery_count": record.delivery_count,
++            "visibility_deadline": record.visibility_deadline,
++            "dead_reason": record.dead_reason,
++            "dead_at": record.dead_at,
++        }
++
++    def _recover(self) -> None:
++        state = self._store.load()
++        if not state:
++            return
++        self._seq = int(state.get("seq", 0))
++        self._id_counter = int(state.get("id_counter", 0))
++        for raw in state.get("records", []):
++            record = self._decode(raw)
++            self._records[record.message_id] = record
++            if record.state == "pending":
++                self._wheel.add(record.message_id, record.due_at)
++
++    def _decode(self, raw: dict[str, Any]) -> _Record:
++        state = str(raw["state"])
++        return _Record(
++            message_id=str(raw["message_id"]),
++            topic=str(raw["topic"]),
++            payload=str(raw["payload"]),
++            seq=int(raw["seq"]),
++            state=state,
++            due_at=float(raw["due_at"]),
++            delivery_count=int(raw["delivery_count"]),
++            visibility_deadline=float(raw["visibility_deadline"]),
++            dead_reason=str(raw.get("dead_reason", "")),
++            dead_at=float(raw.get("dead_at", 0.0)),
++        )
+--- a/starter/app/scheduler.py
++++ b/starter/app/scheduler.py
+@@ -1,42 +1,60 @@
+-"""Scheduling helpers for the delay relay channel.
++"""Timing wheel scheduler and deterministic retry backoff.
+ 
+-Starter state: the channel only knows immediate delivery, so the
+-backoff helper returns zero and the pending list is a plain scan.
+-The feature work replaces this with a real delayed scheduler while
+-keeping the public helper signature stable.
++Pending messages sit in wheel buckets keyed by the whole second of
++their due time, so finding due work never scans messages that are
++still far in the future. Backoff grows exponentially per attempt,
++is capped, and adds jitter derived from a hash of the message id
++and attempt number, which makes every retry schedule reproducible
++across restarts and machines.
+ """
+ 
+ from __future__ import annotations
+ 
++import hashlib
++
+ 
+ def backoff_delay(message_id: str, attempt: int, base: float, cap: float) -> float:
+-    """Return the retry delay in seconds for a failed delivery.
+-
+-    Contract for the finished feature: the delay grows exponentially
+-    with ``attempt`` (starting at 1), is capped at ``cap``, and adds a
+-    deterministic jitter derived from ``message_id`` and ``attempt``
+-    so the same inputs always produce the same delay. The starter
+-    returns zero because retries are immediate today.
+-    """
+-    return 0.0
++    """Return the capped exponential delay plus deterministic jitter."""
++    if attempt < 1:
++        raise ValueError("attempt starts at 1")
++    exponential = min(cap, base * 2 ** (attempt - 1))
++    digest = hashlib.sha256(
++        ("%s:%d" % (message_id, attempt)).encode("utf-8")
++    ).digest()
++    fraction = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
++    return exponential + fraction * 0.5 * base
+ 
+ 
+-class PendingList:
+-    """Insertion ordered list of message ids waiting for delivery."""
++class TimingWheel:
++    """Buckets pending message ids by whole due second."""
+ 
+     def __init__(self) -> None:
+-        self._ids: list[str] = []
++        self._buckets: dict[int, list[str]] = {}
++        self._slot_of: dict[str, int] = {}
+ 
+     def add(self, message_id: str, due_at: float) -> None:
+-        if message_id not in self._ids:
+-            self._ids.append(message_id)
++        self.remove(message_id)
++        slot = int(due_at // 1)
++        self._buckets.setdefault(slot, []).append(message_id)
++        self._slot_of[message_id] = slot
+ 
+     def remove(self, message_id: str) -> None:
+-        if message_id in self._ids:
+-            self._ids.remove(message_id)
++        slot = self._slot_of.pop(message_id, None)
++        if slot is None:
++            return
++        bucket = self._buckets.get(slot, [])
++        if message_id in bucket:
++            bucket.remove(message_id)
++        if not bucket:
++            self._buckets.pop(slot, None)
+ 
+     def due_ids(self, now: float) -> list[str]:
+-        return list(self._ids)
++        horizon = int(now // 1)
++        due: list[str] = []
++        for slot in sorted(self._buckets):
++            if slot <= horizon:
++                due.extend(self._buckets[slot])
++        return due
+ 
+     def __len__(self) -> int:
+-        return len(self._ids)
++        return len(self._slot_of)
+--- a/starter/app/store.py
++++ b/starter/app/store.py
+@@ -1,25 +1,67 @@
+-"""Persistence ledger for the delay relay channel.
++"""SQLite ledger store (standard library sqlite3).
+ 
+-Starter state: state lives only in process memory. A restart loses
+-delayed and in-flight messages, which is one of the gaps the feature
+-work has to close. The finished store must survive process restarts
+-using only the Python standard library.
++Only records that changed are written, one upsert per record inside
++a single transaction, so acking one message never rewrites the
++whole ledger. Acked and cancelled tombstones stay as rows, which
++is what stops those messages from coming back after a restart.
+ """
+ 
+ from __future__ import annotations
+ 
++import json
++import sqlite3
++from pathlib import Path
+ from typing import Any
+ 
+ 
+-class MemoryStore:
+-    """In-process ledger with the save and load shape of a real store."""
++class SqliteLedgerStore:
++    """Per-record ledger backed by a local SQLite database file."""
+ 
+     def __init__(self, path: str | None = None) -> None:
+         self.path = path
+-        self._state: dict[str, Any] | None = None
++        self._conn: sqlite3.Connection | None = None
++        if path is not None:
++            Path(path).parent.mkdir(parents=True, exist_ok=True)
++            self._conn = sqlite3.connect(path)
++            self._conn.execute("PRAGMA journal_mode=WAL")
++            self._conn.execute("PRAGMA synchronous=NORMAL")
++            self._conn.execute(
++                "CREATE TABLE IF NOT EXISTS records "
++                "(message_id TEXT PRIMARY KEY, body TEXT NOT NULL)"
++            )
++            self._conn.execute(
++                "CREATE TABLE IF NOT EXISTS meta "
++                "(key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
++            )
++            self._conn.commit()
+ 
+     def load(self) -> dict[str, Any] | None:
+-        return self._state
++        if self._conn is None:
++            return None
++        rows = self._conn.execute("SELECT body FROM records").fetchall()
++        if not rows:
++            return None
++        meta = dict(self._conn.execute("SELECT key, value FROM meta").fetchall())
++        return {
++            "seq": int(meta.get("seq", 0)),
++            "id_counter": int(meta.get("id_counter", 0)),
++            "records": [json.loads(row[0]) for row in rows],
++        }
+ 
+-    def save(self, state: dict[str, Any]) -> None:
+-        self._state = state
++    def save_records(
++        self, records: list[dict[str, Any]], seq: int, id_counter: int
++    ) -> None:
++        if self._conn is None:
++            return
++        self._conn.executemany(
++            "INSERT OR REPLACE INTO records (message_id, body) VALUES (?, ?)",
++            [
++                (record["message_id"], json.dumps(record, sort_keys=True))
++                for record in records
++            ],
++        )
++        self._conn.executemany(
++            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
++            [("seq", seq), ("id_counter", id_counter)],
++        )
++        self._conn.commit()
