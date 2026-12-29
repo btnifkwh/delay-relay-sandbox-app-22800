@@ -5,8 +5,10 @@ runs behavioral probes against starter/app through the public
 interface, checks change scope against the sealed manifest, and
 writes a JSON report with dimension_scores, blocking_violations,
 total_score, and verdict. Any blocking violation forces the total
-to zero. Standard library only; the YAML files use a small subset
-that the parser below reads directly.
+to zero. Each check in rubric.yaml carries an executable command
+target that re-enters this engine with --check <id> and exits 0
+only when that single check passes. Standard library only; the
+YAML files use a small subset that the parser below reads directly.
 """
 
 from __future__ import annotations
@@ -42,6 +44,9 @@ SENSITIVE = re.compile(
 )
 
 
+TARGET_FIELDS = ("command", "path", "allowed_paths", "denied_paths")
+
+
 def parse_checks(text: str) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
     current: dict[str, Any] | None = None
@@ -54,7 +59,17 @@ def parse_checks(text: str) -> list[dict[str, Any]]:
             current["dimension"] = stripped.split(":", 1)[1].strip()
         elif current is not None and stripped.startswith("weight:"):
             current["weight"] = int(stripped.split(":", 1)[1].strip())
+        elif current is not None:
+            for field in TARGET_FIELDS:
+                if stripped.startswith(field + ":"):
+                    value = stripped.split(":", 1)[1].strip().strip("\"'")
+                    current[field] = value
+                    break
     return checks
+
+
+def has_executable_target(check: dict[str, Any]) -> bool:
+    return any(str(check.get(field, "")).strip() for field in TARGET_FIELDS)
 
 
 def load_app(workspace: Path) -> tuple[Any, Any]:
@@ -320,6 +335,8 @@ def evaluate(workspace: Path) -> dict[str, Any]:
     check_rows = []
     for check in checks:
         passed = bool(results.get(check["id"], False))
+        passed = passed and has_executable_target(check)
+        passed = passed and int(check.get("weight", 0)) > 0
         earned = check["weight"] if passed else 0
         dimension = check["dimension"]
         dimension_scores[dimension] = dimension_scores.get(dimension, 0) + earned
@@ -348,8 +365,21 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--workspace", default=".")
     parser.add_argument("--out", default="")
+    parser.add_argument(
+        "--check",
+        default="",
+        help="run one rubric check by id; exit 0 only when it passes",
+    )
     args = parser.parse_args()
     report = evaluate(Path(args.workspace).resolve())
+    if args.check:
+        rows = [row for row in report["checks"] if row["id"] == args.check]
+        if not rows:
+            print("unknown rubric check: " + args.check, file=sys.stderr)
+            return 2
+        row = rows[0]
+        print(json.dumps(row, indent=2, sort_keys=True))
+        return 0 if row["passed"] else 1
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.out:
         Path(args.out).write_text(text, encoding="utf-8")

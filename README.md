@@ -43,8 +43,10 @@ party dependencies.
 - `solution/`: reference patch, alternative patch, patch applier,
   and `solve.sh`.
 - `rubric.yaml` and `blocking_criteria.yaml`: 16 checks over code
-  quality, test quality, change scope, and code standards, plus
-  hard rules that force the total to zero.
+  quality, test quality, change scope, and code standards, each
+  with an executable `command` target (`--check <id>` on the rubric
+  engine, exit 0 only when that check passes), plus hard rules that
+  force the total to zero.
 - `grader/`: executable rubric engine and grade script.
 - `tests/`: behavior tests and negative cases, run with unittest.
 - `audit/`: verification entrypoint, measured reports and logs,
