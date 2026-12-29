@@ -124,6 +124,11 @@ def main() -> int:
         "fixture_canonical_sha256 " + fixture_digest,
         "seed_messages_json_sha256 " + seed_digest,
         "seed 22800 topics 3 messages 2400 virtual_span_seconds 7200",
+        "scope fixture and seed messages only, not starter sources",
+        "shipped files including the unpatched starter are sealed in",
+        "audit/SHA256SUMS; applying solution/reference.patch or",
+        "solution/alt_impl.patch changes starter/app by design, so",
+        "patched starter hashes differ from the sealed shipped hashes",
         "",
     ]
     (AUDIT / "repro_hashes.txt").write_text(
