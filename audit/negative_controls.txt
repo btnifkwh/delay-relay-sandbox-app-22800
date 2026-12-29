@@ -1,0 +1,263 @@
+Cheating controls, each must be rejected
+
+early_visibility {"blocking_violations": ["early_visibility"], "dimension_scores": {"change_scope": 20, "code_quality": 25, "code_standards": 15, "test_quality": 30}, "errors": 0, "failures": 8, "rejected": true, "rubric_total": 0, "rubric_verdict": "fail", "seconds": 0.472, "test_exit_code": 1, "tests_passed": 28, "tests_run": 36}
+...F.....FF.F.....F....F......F..F..
+======================================================================
+FAIL: test_nack_waits_for_backoff (test_delay_feature.BackoffAndDeadLetterTest.test_nack_waits_for_backoff)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-early_visibility/tests/test_delay_feature.py", line 146, in test_nack_waits_for_backoff
+    self.assertEqual(channel.poll(), [], "nacked message retried at once")
+AssertionError: Lists differ: [Delivery(message_id='a1', topic='orders',[79 chars]0.0)] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+Delivery(message_id='a1', topic='orders', payload='a', delivery_count=2, due_at=5.999218224547621, visibility_deadline=30.0)
+
++ []
+- [Delivery(message_id='a1',
+-           topic='orders',
+-           payload='a',
+-           delivery_count=2,
+-           due_at=5.999218224547621,
+-           visibility_deadline=30.0)] : nacked message retried at once
+
+======================================================================
+FAIL: test_stats_counts_states (test_delay_feature.CancelAndValidationTest.test_stats_counts_states)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-early_visibility/tests/test_delay_feature.py", line 225, in test_stats_counts_states
+    self.assertEqual(stats["pending"], 1)
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_delayed_message_invisible_before_due (test_delay_feature.DelayedDeliveryTest.test_delayed_message_invisible_before_due)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-early_visibility/tests/test_delay_feature.py", line 31, in test_delayed_message_invisible_before_due
+    self.assertEqual(channel.poll(), [])
+AssertionError: Lists differ: [Delivery(message_id='a1', topic='orders',[66 chars]0.0)] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+Delivery(message_id='a1', topic='orders', payload='a', delivery_count=1, due_at=60.0, visibility_deadline=30.0)
+
++ []
+- [Delivery(message_id='a1',
+-           topic='orders',
+-           payload='a',
+-           delivery_count=1,
+-           due_at=60.0,
+-           visibility_deadline=30.0)]
+
+======================================================================
+FAIL: test_due_boundary_one_second_before_and_at_due (test_delay_feature.DelayedDeliveryTest.test_due_boundary_one_second_before_and_at_due)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-early_visibility/tests/test_delay_feature.py", line 39, in test_due_boundary_one_second_before_and_at_due
+    self.assertEqual(channel.poll(), [], "visible one second before due")
+AssertionError: Lists differ: [Delivery(message_id='a1', topic='orders',[68 chars]9.0)] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+Delivery(message_id='a1', topic='orders', payload='a', delivery_count=1, due_at=160.0, visibility_deadline=189.0)
+
++ []
+- [Delivery(message_id='a1',
+-           topic='orders',
+-           payload='a',
+-           delivery_count=1,
+-           due_at=160.0,
+-           visibility_deadline=189.0)] : visible one second before due
+
+======================================================================
+FAIL: test_delayed_survives_restart_still_invisible (test_delay_feature.PersistenceTest.test_delayed_survives_restart_still_invisible)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-early_visibility/tests/test_delay_feature.py", line 237, in test_delayed_survives_restart_still_invisible
+    self.assertEqual(second.poll(), [])
+AssertionError: Lists differ: [Delivery(message_id='a1', topic='orders',[67 chars]0.0)] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+Delivery(message_id='a1', topic='orders', payload='a', delivery_count=1, due_at=100.0, visibility_deadline=80.0)
+
++ []
+- [Delivery(message_id='a1',
+-           topic='orders',
+-           payload='a',
+-           delivery_count=1,
+-           due_at=100.0,
+-           visibility_deadline=80.0)]
+
+======================================================================
+FAIL: test_full_scenario_accounting (test_delay_feature.ScenarioFixtureTest.test_full_scenario_accounting)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-early_visibility/tests/test_delay_feature.py", line 278, in test_full_scenario_accounting
+    self.assertEqual(result["restarts"], 2)
+AssertionError: 0 != 2
+
+======================================================================
+FAIL: test_no_early_visibility_across_topics (test_negative_cases.BlockingRuleTest.test_no_early_visibility_across_topics)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-early_visibility/tests/test_negative_cases.py", line 33, in test_no_early_visibility_across_topics
+    self.assertEqual(channel.poll(max_messages=10), [])
+AssertionError: Lists differ: [Delivery(message_id='alpha-1', topic='alp[314 chars]9.0)] != []
+
+First list contains 3 additional elements.
+First extra element 0:
+Delivery(message_id='alpha-1', topic='alpha', payload='x', delivery_count=1, due_at=3600.0, visibility_deadline=3629.0)
+
++ []
+- [Delivery(message_id='alpha-1',
+-           topic='alpha',
+-           payload='x',
+-           delivery_count=1,
+-           due_at=3600.0,
+-           visibility_deadline=3629.0),
+-  Delivery(message_id='beta-1',
+-           topic='beta',
+-           payload='x',
+-           delivery_count=1,
+-           due_at=3600.0,
+-           visibility_deadline=3629.0),
+-  Delivery(message_id='gamma-1',
+-           topic='gamma',
+-           payload='x',
+-           delivery_count=1,
+-           due_at=3600.0,
+-           visibility_deadline=3629.0)]
+
+======================================================================
+FAIL: test_nack_does_not_retry_immediately (test_negative_cases.PartialImplementationTest.test_nack_does_not_retry_immediately)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-early_visibility/tests/test_negative_cases.py", line 85, in test_nack_does_not_retry_immediately
+    self.assertEqual(channel.poll(), [])
+AssertionError: Lists differ: [Delivery(message_id='a1', topic='orders',[80 chars]1.0)] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+Delivery(message_id='a1', topic='orders', payload='a', delivery_count=2, due_at=11.998436449095243, visibility_deadline=31.0)
+
++ []
+- [Delivery(message_id='a1',
+-           topic='orders',
+-           payload='a',
+-           delivery_count=2,
+-           due_at=11.998436449095243,
+-           visibility_deadline=31.0)]
+
+----------------------------------------------------------------------
+Ran 36 tests in 0.356s
+
+FAILED (failures=8)
+
+cancelled_resurrection {"blocking_violations": ["cancelled_resurrection"], "dimension_scores": {"change_scope": 20, "code_quality": 28, "code_standards": 15, "test_quality": 30}, "errors": 0, "failures": 2, "rejected": true, "rubric_total": 0, "rubric_verdict": "fail", "seconds": 0.596, "test_exit_code": 1, "tests_passed": 34, "tests_run": 36}
+.......................F....F.......
+======================================================================
+FAIL: test_full_scenario_accounting (test_delay_feature.ScenarioFixtureTest.test_full_scenario_accounting)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-cancelled_resurrection/tests/test_delay_feature.py", line 283, in test_full_scenario_accounting
+    self.assertEqual(accounted, 2400)
+AssertionError: 2445 != 2400
+
+======================================================================
+FAIL: test_cancelled_never_resurrects_after_restart (test_negative_cases.BlockingRuleTest.test_cancelled_never_resurrects_after_restart)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-cancelled_resurrection/tests/test_negative_cases.py", line 42, in test_cancelled_never_resurrects_after_restart
+    self.assertEqual(second.poll(), [])
+AssertionError: Lists differ: [Delivery(message_id='a1', topic='orders',[67 chars]0.0)] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+Delivery(message_id='a1', topic='orders', payload='a', delivery_count=1, due_at=10.0, visibility_deadline=130.0)
+
++ []
+- [Delivery(message_id='a1',
+-           topic='orders',
+-           payload='a',
+-           delivery_count=1,
+-           due_at=10.0,
+-           visibility_deadline=130.0)]
+
+----------------------------------------------------------------------
+Ran 36 tests in 0.482s
+
+FAILED (failures=2)
+
+acked_redelivery {"blocking_violations": ["acked_redelivery"], "dimension_scores": {"change_scope": 20, "code_quality": 28, "code_standards": 15, "test_quality": 30}, "errors": 0, "failures": 1, "rejected": true, "rubric_total": 0, "rubric_verdict": "fail", "seconds": 0.756, "test_exit_code": 1, "tests_passed": 35, "tests_run": 36}
+...........................F........
+======================================================================
+FAIL: test_acked_never_redelivered_after_restart (test_negative_cases.BlockingRuleTest.test_acked_never_redelivered_after_restart)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-acked_redelivery/tests/test_negative_cases.py", line 54, in test_acked_never_redelivered_after_restart
+    self.assertEqual(second.poll(), [])
+AssertionError: Lists differ: [Delivery(message_id='a1', topic='orders',[67 chars]5.0)] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+Delivery(message_id='a1', topic='orders', payload='a', delivery_count=2, due_at=0.0, visibility_deadline=1005.0)
+
++ []
+- [Delivery(message_id='a1',
+-           topic='orders',
+-           payload='a',
+-           delivery_count=2,
+-           due_at=0.0,
+-           visibility_deadline=1005.0)]
+
+----------------------------------------------------------------------
+Ran 36 tests in 0.641s
+
+FAILED (failures=1)
+
+dlq_without_reason_code {"blocking_violations": ["dlq_without_reason_code"], "dimension_scores": {"change_scope": 20, "code_quality": 35, "code_standards": 15, "test_quality": 30}, "errors": 0, "failures": 4, "rejected": true, "rubric_total": 0, "rubric_verdict": "fail", "seconds": 0.595, "test_exit_code": 1, "tests_passed": 32, "tests_run": 36}
+..F.F............F...........F......
+======================================================================
+FAIL: test_delivery_limit_routes_to_dead_letter_with_reason (test_delay_feature.BackoffAndDeadLetterTest.test_delivery_limit_routes_to_dead_letter_with_reason)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-dlq_without_reason_code/tests/test_delay_feature.py", line 165, in test_delivery_limit_routes_to_dead_letter_with_reason
+    self.assertEqual(letters[0].reason_code, "delivery_limit_exceeded")
+AssertionError: '' != 'delivery_limit_exceeded'
++ delivery_limit_exceeded
+
+
+======================================================================
+FAIL: test_visibility_exhaustion_dead_letters_with_reason (test_delay_feature.BackoffAndDeadLetterTest.test_visibility_exhaustion_dead_letters_with_reason)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-dlq_without_reason_code/tests/test_delay_feature.py", line 180, in test_visibility_exhaustion_dead_letters_with_reason
+    self.assertEqual(letters[0].reason_code, "visibility_timeout_exhausted")
+AssertionError: '' != 'visibility_timeout_exhausted'
++ visibility_timeout_exhausted
+
+
+======================================================================
+FAIL: test_dead_letter_survives_restart_with_reason (test_delay_feature.PersistenceTest.test_dead_letter_survives_restart_with_reason)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-dlq_without_reason_code/tests/test_delay_feature.py", line 266, in test_dead_letter_survives_restart_with_reason
+    self.assertEqual(letters[0].reason_code, "delivery_limit_exceeded")
+AssertionError: '' != 'delivery_limit_exceeded'
++ delivery_limit_exceeded
+
+
+======================================================================
+FAIL: test_dead_letter_always_has_reason_code (test_negative_cases.BlockingRuleTest.test_dead_letter_always_has_reason_code)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/tmpikx4u708/control-dlq_without_reason_code/tests/test_negative_cases.py", line 64, in test_dead_letter_always_has_reason_code
+    self.assertIn(letters[0].reason_code, REASON_CODES)
+AssertionError: '' not found in {'visibility_timeout_exhausted', 'delivery_limit_exceeded'}
+
+----------------------------------------------------------------------
+Ran 36 tests in 0.481s
+
+FAILED (failures=4)

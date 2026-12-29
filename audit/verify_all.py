@@ -111,8 +111,8 @@ def compliance_scan(root: Path) -> dict[str, Any]:
             elif isinstance(node, ast.ImportFrom) and node.module:
                 imports.add(node.module.split(".")[0])
     third_party = sorted(
-        name for name in imports if name not in stdlib and name != "app"
-        and name != "channel_sim"
+        name for name in imports if name not in stdlib
+        and name not in ("app", "channel_sim", "verify_all")
     )
     return {
         "imports": sorted(imports),

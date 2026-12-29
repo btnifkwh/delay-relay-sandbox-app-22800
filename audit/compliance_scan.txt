@@ -1,0 +1,9 @@
+SPDX and compliance inventory
+package license: MIT
+runtime: Python 3.12.7 standard library only (PSF-2.0)
+third party dependencies: none
+copyleft components: none
+imports observed: __future__, app, argparse, ast, channel_sim, dataclasses, hashlib, importlib, inspect, json, os, pathlib, random, re, shutil, subprocess, sys, tempfile, time, types, typing, unittest, verify_all
+third party imports: none
+sensitive value hits: none
+result: pass

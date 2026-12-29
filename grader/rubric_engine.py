@@ -205,7 +205,7 @@ def naming_ok(sources: dict[str, str]) -> bool:
     for text in sources.values():
         for node in ast.walk(ast.parse(text)):
             if isinstance(node, ast.FunctionDef):
-                if not re.fullmatch(r"_?[a-z][a-z0-9_]*", node.name):
+                if not re.fullmatch(r"(_?[a-z][a-z0-9_]*|__[a-z]+__)", node.name):
                     return False
             if isinstance(node, ast.ClassDef):
                 if not re.fullmatch(r"_?[A-Z][A-Za-z0-9]*", node.name):

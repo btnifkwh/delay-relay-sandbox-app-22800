@@ -1,0 +1,3 @@
+fixture_canonical_sha256 a4e64c09238282a9b22cb6b763787a51fdb0d4b397fd2a81af2d3d6a4c0df060
+seed_messages_json_sha256 7bd92f4b50d33fe5fc02c1d45c0fd46181a4013aaa09549554e5de6910b9394d
+seed 22800 topics 3 messages 2400 virtual_span_seconds 7200

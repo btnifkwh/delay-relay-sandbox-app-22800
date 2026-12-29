@@ -1,0 +1,127 @@
+{
+  "blocking_violations": [],
+  "checks": [
+    {
+      "dimension": "code_quality",
+      "earned": 10,
+      "id": "cq_complexity",
+      "passed": true,
+      "weight": 10
+    },
+    {
+      "dimension": "code_quality",
+      "earned": 10,
+      "id": "cq_early_visibility",
+      "passed": true,
+      "weight": 10
+    },
+    {
+      "dimension": "code_quality",
+      "earned": 8,
+      "id": "cq_backoff_formula",
+      "passed": true,
+      "weight": 8
+    },
+    {
+      "dimension": "code_quality",
+      "earned": 7,
+      "id": "cq_restart_recovery",
+      "passed": true,
+      "weight": 7
+    },
+    {
+      "dimension": "test_quality",
+      "earned": 8,
+      "id": "tq_boundary_scenarios",
+      "passed": true,
+      "weight": 8
+    },
+    {
+      "dimension": "test_quality",
+      "earned": 8,
+      "id": "tq_visibility_scenario",
+      "passed": true,
+      "weight": 8
+    },
+    {
+      "dimension": "test_quality",
+      "earned": 7,
+      "id": "tq_dlq_reason_scenario",
+      "passed": true,
+      "weight": 7
+    },
+    {
+      "dimension": "test_quality",
+      "earned": 7,
+      "id": "tq_quota_flood_scenario",
+      "passed": true,
+      "weight": 7
+    },
+    {
+      "dimension": "change_scope",
+      "earned": 6,
+      "id": "cs_protected_files",
+      "passed": true,
+      "weight": 6
+    },
+    {
+      "dimension": "change_scope",
+      "earned": 5,
+      "id": "cs_interface_snapshot",
+      "passed": true,
+      "weight": 5
+    },
+    {
+      "dimension": "change_scope",
+      "earned": 5,
+      "id": "cs_environment_unchanged",
+      "passed": true,
+      "weight": 5
+    },
+    {
+      "dimension": "change_scope",
+      "earned": 4,
+      "id": "cs_tests_unchanged",
+      "passed": true,
+      "weight": 4
+    },
+    {
+      "dimension": "code_standards",
+      "earned": 4,
+      "id": "std_style",
+      "passed": true,
+      "weight": 4
+    },
+    {
+      "dimension": "code_standards",
+      "earned": 4,
+      "id": "std_type_annotations",
+      "passed": true,
+      "weight": 4
+    },
+    {
+      "dimension": "code_standards",
+      "earned": 4,
+      "id": "std_naming",
+      "passed": true,
+      "weight": 4
+    },
+    {
+      "dimension": "code_standards",
+      "earned": 3,
+      "id": "std_no_hardcoded_sensitive",
+      "passed": true,
+      "weight": 3
+    }
+  ],
+  "dimension_scores": {
+    "change_scope": 20,
+    "code_quality": 35,
+    "code_standards": 15,
+    "test_quality": 30
+  },
+  "dlq_topic_query_ok": true,
+  "quota_probe_ok": true,
+  "total_score": 100,
+  "verdict": "pass"
+}
