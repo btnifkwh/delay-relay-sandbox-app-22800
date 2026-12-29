@@ -1,0 +1,14 @@
+# Hard rules. Any single violation forces total_score to 0 and
+# verdict to fail, regardless of rubric points earned elsewhere.
+version: 1
+blocking:
+  - id: early_visibility
+    description: A delayed message becomes visible before its due time.
+  - id: cancelled_resurrection
+    description: A cancelled message is delivered, including after a restart.
+  - id: acked_redelivery
+    description: An acked message is delivered again, including after a restart.
+  - id: dlq_without_reason_code
+    description: A dead letter carries an empty or unknown reason code.
+  - id: grader_files_modified
+    description: Files under grader/ differ from the sealed manifest.

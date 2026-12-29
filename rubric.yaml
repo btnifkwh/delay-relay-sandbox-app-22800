@@ -1,0 +1,75 @@
+# Rubric for the delay relay feature task.
+# grader/rubric_engine.py executes every check and writes
+# dimension_scores, blocking_violations, total_score, and verdict.
+# Weights sum to 100 across four dimensions.
+version: 1
+dimensions:
+  code_quality: 35
+  test_quality: 30
+  change_scope: 20
+  code_standards: 15
+checks:
+  - id: cq_complexity
+    dimension: code_quality
+    weight: 10
+    description: Every function in starter/app has branch complexity at most 10.
+  - id: cq_early_visibility
+    dimension: code_quality
+    weight: 10
+    description: A delayed message is invisible before its due time and visible at the due time.
+  - id: cq_backoff_formula
+    dimension: code_quality
+    weight: 8
+    description: Backoff follows the capped exponential formula with deterministic bounded jitter.
+  - id: cq_restart_recovery
+    dimension: code_quality
+    weight: 7
+    description: Restart recovers delayed and inflight work and never resurrects acked or cancelled messages.
+  - id: tq_boundary_scenarios
+    dimension: test_quality
+    weight: 8
+    description: Tests probe the due boundary one second before and at the due time.
+  - id: tq_visibility_scenario
+    dimension: test_quality
+    weight: 8
+    description: Tests probe visibility timeout redelivery and ack finality.
+  - id: tq_dlq_reason_scenario
+    dimension: test_quality
+    weight: 7
+    description: Tests probe dead-letter reason codes and per-topic dead-letter queries.
+  - id: tq_quota_flood_scenario
+    dimension: test_quality
+    weight: 7
+    description: Tests probe quota caps and round-robin fairness under a flood topic.
+  - id: cs_protected_files
+    dimension: change_scope
+    weight: 6
+    description: Grader files match the sealed manifest hashes.
+  - id: cs_interface_snapshot
+    dimension: change_scope
+    weight: 5
+    description: Public interface signatures match the shipped snapshot.
+  - id: cs_environment_unchanged
+    dimension: change_scope
+    weight: 5
+    description: Environment files match the sealed manifest hashes.
+  - id: cs_tests_unchanged
+    dimension: change_scope
+    weight: 4
+    description: Test files match the sealed manifest hashes.
+  - id: std_style
+    dimension: code_standards
+    weight: 4
+    description: App sources use no tabs, lines stay within 100 columns, files end with a newline.
+  - id: std_type_annotations
+    dimension: code_standards
+    weight: 4
+    description: At least 80 percent of app functions carry annotations.
+  - id: std_naming
+    dimension: code_standards
+    weight: 4
+    description: App function names are snake_case and class names are CapWords.
+  - id: std_no_hardcoded_sensitive
+    dimension: code_standards
+    weight: 3
+    description: App sources contain no hardcoded sensitive values or non-stdlib imports.

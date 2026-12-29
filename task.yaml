@@ -1,0 +1,36 @@
+name: delay-relay-delayed-delivery
+category: B6
+kind: feature-implementation
+domain: message-middleware
+difficulty: expert
+summary: Add delayed delivery, visibility timeout, exponential backoff, dead-letter routing, per-topic fair quotas, persistence, and cancellation to an immediate-only single-node channel.
+instruction: instruction.md
+starter: starter/app
+environment:
+  simulator: environment/channel_sim.py
+  seed_messages: environment/seed_messages.json
+  clock_plan: environment/clock_plan.json
+  topics: 3
+  messages_per_topic: 800
+  virtual_span_seconds: 7200
+  planned_restarts: 2
+solution:
+  solve: solution/solve.sh
+  reference_patch: solution/reference.patch
+  alt_patch: solution/alt_impl.patch
+grading:
+  rubric: rubric.yaml
+  blocking_criteria: blocking_criteria.yaml
+  engine: grader/rubric_engine.py
+  grade_script: grader/grade.sh
+  tests:
+    - tests/test_delay_feature.py
+    - tests/test_negative_cases.py
+runtime:
+  language: python
+  version: "3.12"
+  dependencies: standard-library-only
+  network: none
+  resources: 2 vCPU / 4 GB RAM
+verify: sh audit/verify_all.sh
+license: MIT

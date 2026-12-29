@@ -1,0 +1,1 @@
+{"backoff_base_seconds":5,"backoff_cap_seconds":120,"clock_step_seconds":60,"max_deliveries":3,"messages_per_topic":800,"quota_per_topic":25,"restart_at_seconds":[1800,5400],"seed":22800,"topics":["order-timeout","retry-notice","digest"],"total_messages":2400,"virtual_span_seconds":7200,"visibility_timeout_seconds":45}
