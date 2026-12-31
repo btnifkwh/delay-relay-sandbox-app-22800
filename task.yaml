@@ -19,6 +19,7 @@ solution:
   solve: solution/solve.sh
   reference_patch: solution/reference.patch
   alt_patch: solution/alt_impl.patch
+  alt_env: ALT=1
 grading:
   rubric: rubric.yaml
   blocking_criteria: blocking_criteria.yaml

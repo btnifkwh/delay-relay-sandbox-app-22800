@@ -45,6 +45,9 @@ services:
       REDIS_PORT: "6379"
       API_HOST: "0.0.0.0"
       API_PORT: "8080"
+    volumes:
+      - ./starter/app:/workspace/starter/app:ro
+      - ./service/relay_service:/workspace/service/relay_service:ro
     command: ["python3", "-m", "relay_service", "serve"]
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]

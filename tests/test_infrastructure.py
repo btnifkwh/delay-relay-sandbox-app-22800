@@ -40,6 +40,10 @@ class ContainerContractTest(unittest.TestCase):
                        "audit/live_verify.py", "service_healthy"):
             self.assertIn(needle, text)
         self.assertNotIn("network_mode: none", text)
+        self.assertIn("./starter/app:/workspace/starter/app:ro", text)
+        self.assertIn(
+            "./service/relay_service:/workspace/service/relay_service:ro",
+            text)
         solve = text.split("  solve:")[1].split("  verify:")[0]
         for banned in ("solution", "tests", "audit", "grader"):
             self.assertNotIn("./" + banned, solve)
