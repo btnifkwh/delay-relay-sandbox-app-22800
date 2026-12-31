@@ -1,57 +1,9 @@
 {
-  "alternative": {
-    "blocking_violations": [],
-    "dimension_scores": {
-      "change_scope": 20,
-      "code_quality": 35,
-      "code_standards": 15,
-      "test_quality": 30
-    },
-    "errors": 0,
-    "failures": 0,
-    "rubric_total": 100,
-    "rubric_verdict": "pass",
-    "seconds": 0.548,
-    "test_exit_code": 0,
-    "tests_passed": 36,
-    "tests_run": 36
-  },
-  "both_pass": true,
-  "reference": {
-    "blocking_violations": [],
-    "dimension_scores": {
-      "change_scope": 20,
-      "code_quality": 35,
-      "code_standards": 15,
-      "test_quality": 30
-    },
-    "errors": 0,
-    "failures": 0,
-    "rubric_total": 100,
-    "rubric_verdict": "pass",
-    "seconds": 0.586,
-    "test_exit_code": 0,
-    "tests_passed": 36,
-    "tests_run": 36
-  },
-  "scenario": {
-    "acked": 2331,
-    "cancelled": 45,
-    "dead": 24,
-    "dead_by_topic": {
-      "digest": 8,
-      "order-timeout": 7,
-      "retry-notice": 9
-    },
-    "deliveries": 2618,
-    "early_deliveries": 0,
-    "inflight": 0,
-    "pending": 0,
-    "published": 2400,
-    "redeliveries": 263,
-    "restarts": 2,
-    "seconds": 0.567,
-    "topics": 3,
-    "virtual_span_seconds": 7200
-  }
+  "alt_patch_bytes": 16213,
+  "alt_rubric_total": 100,
+  "controls_rejected": true,
+  "nop_failed": true,
+  "oracle_rubric_total": 100,
+  "reference_patch_bytes": 21190,
+  "similarity": 0.2774
 }

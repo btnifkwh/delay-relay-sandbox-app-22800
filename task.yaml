@@ -1,4 +1,5 @@
 name: delay-relay-delayed-delivery
+version: 3.0.0
 category: B6
 kind: feature-implementation
 domain: message-middleware
@@ -26,11 +27,20 @@ grading:
   tests:
     - tests/test_delay_feature.py
     - tests/test_negative_cases.py
+service:
+  package: service/relay_service
+  database: postgres:16.4-alpine
+  cache: redis:7.2-alpine
+  schema: environment/db/init/01_schema.sql
+  api_health: GET /health
 runtime:
   language: python
   version: "3.12"
-  dependencies: standard-library-only
-  network: none
+  image: python:3.12.7-slim-bookworm
+  dependencies: requirements.lock
+  starter_dependencies: standard-library-only
+  network: internal-bridge
   resources: 2 vCPU / 4 GB RAM
 verify: sh audit/verify_all.sh
+live_verify: python3 -B audit/live_verify.py
 license: MIT

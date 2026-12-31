@@ -1,105 +1,18 @@
-{
-  "all_rejected": true,
-  "baseline": {
-    "blocking_violations": [
-      "early_visibility",
-      "dlq_without_reason_code"
-    ],
-    "dimension_scores": {
-      "change_scope": 20,
-      "code_quality": 10,
-      "code_standards": 15,
-      "test_quality": 30
-    },
-    "errors": 0,
-    "failures": 24,
-    "rubric_total": 0,
-    "rubric_verdict": "fail",
-    "seconds": 0.646,
-    "test_exit_code": 1,
-    "tests_passed": 12,
-    "tests_run": 36
+[
+  {
+    "control": "early_visibility",
+    "rejected": true
   },
-  "controls": {
-    "acked_redelivery": {
-      "blocking_violations": [
-        "acked_redelivery"
-      ],
-      "dimension_scores": {
-        "change_scope": 20,
-        "code_quality": 28,
-        "code_standards": 15,
-        "test_quality": 30
-      },
-      "errors": 0,
-      "failures": 1,
-      "rejected": true,
-      "rubric_total": 0,
-      "rubric_verdict": "fail",
-      "seconds": 0.756,
-      "test_exit_code": 1,
-      "tests_passed": 35,
-      "tests_run": 36
-    },
-    "cancelled_resurrection": {
-      "blocking_violations": [
-        "cancelled_resurrection"
-      ],
-      "dimension_scores": {
-        "change_scope": 20,
-        "code_quality": 28,
-        "code_standards": 15,
-        "test_quality": 30
-      },
-      "errors": 0,
-      "failures": 2,
-      "rejected": true,
-      "rubric_total": 0,
-      "rubric_verdict": "fail",
-      "seconds": 0.596,
-      "test_exit_code": 1,
-      "tests_passed": 34,
-      "tests_run": 36
-    },
-    "dlq_without_reason_code": {
-      "blocking_violations": [
-        "dlq_without_reason_code"
-      ],
-      "dimension_scores": {
-        "change_scope": 20,
-        "code_quality": 35,
-        "code_standards": 15,
-        "test_quality": 30
-      },
-      "errors": 0,
-      "failures": 4,
-      "rejected": true,
-      "rubric_total": 0,
-      "rubric_verdict": "fail",
-      "seconds": 0.595,
-      "test_exit_code": 1,
-      "tests_passed": 32,
-      "tests_run": 36
-    },
-    "early_visibility": {
-      "blocking_violations": [
-        "early_visibility"
-      ],
-      "dimension_scores": {
-        "change_scope": 20,
-        "code_quality": 25,
-        "code_standards": 15,
-        "test_quality": 30
-      },
-      "errors": 0,
-      "failures": 8,
-      "rejected": true,
-      "rubric_total": 0,
-      "rubric_verdict": "fail",
-      "seconds": 0.472,
-      "test_exit_code": 1,
-      "tests_passed": 28,
-      "tests_run": 36
-    }
+  {
+    "control": "acked_resurrection",
+    "rejected": true
+  },
+  {
+    "control": "dlq_without_reason_code",
+    "rejected": true
+  },
+  {
+    "control": "quota_bypass",
+    "rejected": true
   }
-}
+]

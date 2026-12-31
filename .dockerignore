@@ -1,0 +1,10 @@
+.git
+tests
+solution
+milestones
+checkpoints
+audit
+grader
+__pycache__
+*.pyc
+.ruff_cache

@@ -1,46 +1,62 @@
 --- a/starter/app/channel.py
 +++ b/starter/app/channel.py
-@@ -1,20 +1,24 @@
+@@ -1,15 +1,13 @@
 -"""Single-node message channel with immediate delivery only.
 -
--This is the starting point for the feature task. Publishing makes a
--message visible at once, a nack requeues it at once, one busy topic
--can fill every poll round, nothing is written to disk, and there is
--no dead-letter routing. The public interface below is the contract:
--the finished feature keeps every signature and changes the behavior
--to the semantics described in instruction.md.
+-This is the starting point for the feature task. The supporting
+-subsystems are real: validation, the virtual clock, topic
+-registry, metrics, audit trail, reporting, and health probes all
+-run on every operation. What is missing is the feature itself.
+-Publishing makes a message visible at once, a nack requeues it
+-at once, one busy topic can fill every poll round, nothing is
+-written to disk, inflight work never returns, and poison
+-messages loop forever. The public interface below is the
+-contract: the finished feature keeps every signature and
+-changes the behavior to the semantics in instruction.md.
 +"""Delay relay channel: delayed delivery with fair, durable retries.
 +
 +One virtual clock drives every timer. Delayed and backing-off
-+messages wait in a timing wheel until their due time, inflight
-+messages carry a visibility deadline, exhausted messages route to
-+the dead-letter queue with a reason code, each poll round caps any
-+single topic at its quota while topics take turns, and the SQLite
-+ledger makes delayed, inflight, and dead state survive restarts
-+without resurrecting acked or cancelled messages.
++messages wait in the scheduler heap until their due time,
++inflight messages carry a visibility deadline and return when
++it lapses, exhausted messages route to the dead-letter book
++with a reason code, each poll round caps any single topic at
++its quota while topics take turns, and the SQLite ledger makes
++delayed, inflight, and dead state survive restarts without
++resurrecting acked or cancelled messages.
  """
  
  from __future__ import annotations
- 
--from dataclasses import dataclass, field
-+from dataclasses import dataclass
- from typing import Any
- 
+@@ -19,7 +17,11 @@
+ from app.audit_trail import AuditTrail
+ from app.clock import VirtualClock
+ from app.config import ChannelConfig
+-from app.deadletter import DeadLetterBook
++from app.deadletter import (
++    REASON_DELIVERY_LIMIT,
++    REASON_VISIBILITY_LIMIT,
++    DeadLetterBook,
++)
+ from app.errors import DuplicateMessageError
+ from app.fairness import RoundRobinPlanner
+ from app.health import HealthProbe
+@@ -30,6 +32,7 @@
+ from app.records import (
+     ACKED,
+     CANCELLED,
++    DEAD,
+     INFLIGHT,
+     PENDING,
+     DeadLetter,
+@@ -38,7 +41,7 @@
+ )
+ from app.reporting import ReportBuilder
+ from app.retention import RetentionPolicy
 -from app.scheduler import PendingList
--from app.store import MemoryStore
-+from app.scheduler import TimingWheel, backoff_delay
-+from app.store import SqliteLedgerStore
-+
-+REASON_NACK_LIMIT = "delivery_limit_exceeded"
-+REASON_VISIBILITY_LIMIT = "visibility_timeout_exhausted"
- 
- 
- @dataclass(frozen=True)
-@@ -53,11 +57,10 @@
-     visibility_deadline: float = 0.0
-     dead_reason: str = ""
-     dead_at: float = 0.0
--    extra: dict[str, Any] = field(default_factory=dict)
++from app.scheduler import PendingList, backoff_delay
+ from app.serialization import record_from_dict
+ from app.store import SnapshotStore
+ from app.topics import TopicRegistry
+@@ -48,7 +51,7 @@
  
  
  class DelayChannel:
@@ -49,417 +65,480 @@
  
      def __init__(
          self,
-@@ -69,7 +72,7 @@
-         backoff_base: float = 2.0,
-         backoff_cap: float = 60.0,
-     ) -> None:
--        self._store = MemoryStore(store_path)
-+        self._store = SqliteLedgerStore(store_path)
-         self._now = float(now)
-         self._visibility_timeout = float(visibility_timeout)
-         self._max_deliveries = int(max_deliveries)
-@@ -77,9 +80,10 @@
-         self._backoff_base = float(backoff_base)
-         self._backoff_cap = float(backoff_cap)
-         self._records: dict[str, _Record] = {}
--        self._pending = PendingList()
-+        self._wheel = TimingWheel()
-         self._seq = 0
-         self._id_counter = 0
-+        self._recover()
+@@ -110,7 +113,9 @@
  
-     @property
-     def now(self) -> float:
-@@ -89,6 +93,7 @@
-         if seconds < 0:
-             raise ValueError("virtual clock only moves forward")
-         self._now += float(seconds)
-+        self._expire_inflight()
-         return self._now
+     def advance(self, seconds: float) -> float:
+         """Move the virtual clock forward and return the new time."""
+-        return self._clock.advance(seconds)
++        moment = self._clock.advance(seconds)
++        self._sweep_expired()
++        return moment
  
      def publish(
-@@ -113,10 +118,11 @@
+         self,
+@@ -138,7 +143,7 @@
              topic=topic,
              payload=payload,
              seq=self._seq,
--            due_at=self._now,
-+            due_at=self._now + float(deliver_after),
+-            due_at=self._clock.now,
++            due_at=self._clock.deadline(delay),
+             published_at=self._clock.now,
+             last_change_at=self._clock.now,
          )
-         self._records[message_id] = record
--        self._pending.add(message_id, record.due_at)
-+        self._wheel.add(message_id, record.due_at)
-+        self._persist([record])
-         return message_id
- 
-     def poll(
-@@ -124,18 +130,51 @@
-         max_messages: int = 10,
-         topics: list[str] | None = None,
+@@ -159,15 +164,17 @@
      ) -> list[Delivery]:
--        deliveries: list[Delivery] = []
--        for message_id in self._pending.due_ids(self._now):
--            if len(deliveries) >= max_messages:
--                break
-+        self._expire_inflight()
-+        queues = self._due_queues(topics)
-+        chosen = self._round_robin(queues, max_messages)
-+        deliveries = [self._dispatch(record) for record in chosen]
-+        if deliveries:
-+            self._persist(chosen)
-+        return deliveries
-+
-+    def _due_queues(self, topics: list[str] | None) -> dict[str, list[_Record]]:
-+        queues: dict[str, list[_Record]] = {}
-+        for message_id in self._wheel.due_ids(self._now):
+         """Run one poll round and return the deliveries chosen."""
+         limit = validate_poll_request(max_messages, topics)
++        self._sweep_expired()
+         allowed = self._topics.allowed(topics)
+         candidates: list[MessageRecord] = []
+         for message_id in self._pending.due_ids(self.now):
              record = self._records[message_id]
-+            if record.state != "pending" or record.due_at > self._now:
-+                continue
-             if topics is not None and record.topic not in topics:
+-            if record.state != PENDING:
++            if not record.is_due(self.now):
                  continue
--            deliveries.append(self._dispatch(record))
--        return deliveries
-+            queues.setdefault(record.topic, []).append(record)
-+        for queue in queues.values():
-+            queue.sort(key=lambda item: (item.due_at, item.seq))
-+        return queues
-+
-+    def _round_robin(
-+        self, queues: dict[str, list[_Record]], max_messages: int
-+    ) -> list[_Record]:
-+        chosen: list[_Record] = []
-+        taken: dict[str, int] = {topic: 0 for topic in queues}
-+        order = sorted(queues)
-+        while len(chosen) < max_messages:
-+            progressed = False
-+            for topic in order:
-+                if len(chosen) >= max_messages:
-+                    break
-+                if taken[topic] >= self._quota_per_topic:
-+                    continue
-+                if taken[topic] >= len(queues[topic]):
-+                    continue
-+                chosen.append(queues[topic][taken[topic]])
-+                taken[topic] += 1
-+                progressed = True
-+            if not progressed:
-+                break
-+        return chosen
+             if topics is not None and record.topic not in allowed:
+                 continue
+             candidates.append(record)
++        candidates.sort(key=lambda record: record.sort_key())
+         chosen = self._planner.plan(
+             candidates, self._config.quota_per_topic, limit, allowed
+         )
+@@ -188,8 +195,34 @@
+         self._persist(record)
+         return record.to_delivery()
  
-     def _dispatch(self, record: _Record) -> Delivery:
--        self._pending.remove(record.message_id)
-+        self._wheel.remove(record.message_id)
-         record.state = "inflight"
-         record.delivery_count += 1
-         record.visibility_deadline = self._now + self._visibility_timeout
-@@ -153,35 +192,64 @@
-         if record is None or record.state != "inflight":
++    def _route_dead(self, record: MessageRecord, reason: str) -> None:
++        self._pending.remove(record.message_id)
++        self._lifecycle.move(record, DEAD)
++        record.last_change_at = self.now
++        self._book.route(record, reason, self.now)
++        self._metrics.increment("dead_lettered")
++        self._trail.record(self.now, "dead_lettered", record.message_id,
++                           record.topic, reason)
++        self._persist(record)
++
++    def _sweep_expired(self) -> None:
++        query = MessageQuery(list(self._records.values()))
++        for record in query.expired_inflight(self.now):
++            self._metrics.increment("visibility_expiries")
++            if self._config.deliveries_exhausted(record.delivery_count):
++                self._route_dead(record, REASON_VISIBILITY_LIMIT)
++                continue
++            self._lifecycle.move(record, PENDING)
++            record.due_at = record.visibility_deadline
++            record.last_change_at = self.now
++            self._pending.add(record.message_id, record.due_at)
++            self._trail.record(self.now, "visibility_expired",
++                               record.message_id, record.topic)
++            self._persist(record)
++
+     def ack(self, message_id: str) -> bool:
+         """Acknowledge an inflight message. Final when it succeeds."""
++        self._sweep_expired()
+         record = self._records.get(message_id)
+         if record is None or record.state != INFLIGHT:
              return False
-         record.state = "acked"
-+        self._persist([record])
-         return True
+@@ -202,22 +235,32 @@
  
      def nack(self, message_id: str) -> bool:
+         """Fail an inflight message so it can be delivered again."""
++        self._sweep_expired()
          record = self._records.get(message_id)
-         if record is None or record.state != "inflight":
+         if record is None or record.state != INFLIGHT:
              return False
--        record.state = "pending"
--        record.due_at = self._now
--        self._pending.add(message_id, record.due_at)
-+        if record.delivery_count >= self._max_deliveries:
-+            self._route_dead(record, REASON_NACK_LIMIT)
-+        else:
-+            delay = backoff_delay(
-+                message_id,
-+                record.delivery_count,
-+                self._backoff_base,
-+                self._backoff_cap,
-+            )
-+            record.state = "pending"
-+            record.due_at = self._now + delay
-+            self._wheel.add(message_id, record.due_at)
-+        self._persist([record])
++        self._metrics.increment("nacked")
++        if self._config.deliveries_exhausted(record.delivery_count):
++            self._route_dead(record, REASON_DELIVERY_LIMIT)
++            return True
+         self._lifecycle.move(record, PENDING)
+-        record.due_at = self.now
++        record.due_at = self.now + backoff_delay(
++            message_id,
++            record.delivery_count,
++            self._config.backoff_base,
++            self._config.backoff_cap,
++        )
+         record.last_change_at = self.now
+         self._pending.add(message_id, record.due_at)
+-        self._metrics.increment("nacked")
+         self._trail.record(self.now, "nacked", message_id, record.topic)
+         self._persist(record)
          return True
  
      def cancel(self, message_id: str) -> bool:
+-        """Cancel a waiting message so it is never delivered."""
++        """Cancel a pending or inflight message. Final on success."""
++        self._sweep_expired()
          record = self._records.get(message_id)
--        if record is None or record.state != "pending":
-+        if record is None or record.state not in ("pending", "inflight"):
+-        if record is None or record.state != PENDING:
++        if record is None or record.state not in (PENDING, INFLIGHT):
              return False
-         record.state = "cancelled"
--        self._pending.remove(message_id)
-+        self._wheel.remove(message_id)
-+        self._persist([record])
-         return True
+         self._lifecycle.move(record, CANCELLED)
+         record.last_change_at = self.now
+@@ -229,10 +272,12 @@
  
      def dead_letters(self, topic: str | None = None) -> list[DeadLetter]:
--        return []
-+        self._expire_inflight()
-+        letters = [
-+            DeadLetter(
-+                message_id=record.message_id,
-+                topic=record.topic,
-+                payload=record.payload,
-+                reason_code=record.dead_reason,
-+                delivery_count=record.delivery_count,
-+                dead_at=record.dead_at,
-+            )
-+            for record in self._records.values()
-+            if record.state == "dead"
-+            and (topic is None or record.topic == topic)
-+        ]
-+        letters.sort(key=lambda item: (item.dead_at, item.message_id))
-+        return letters
+         """Dead letters overall or for one original topic."""
++        self._sweep_expired()
+         return self._book.letters(topic)
  
      def message_state(self, message_id: str) -> str | None:
-+        self._expire_inflight()
+         """Lifecycle state of one message, or None when unknown."""
++        self._sweep_expired()
          record = self._records.get(message_id)
          if record is None:
              return None
-         return record.state
+@@ -240,6 +285,7 @@
  
      def stats(self) -> dict[str, int]:
-+        self._expire_inflight()
-         counts = {"pending": 0, "inflight": 0, "acked": 0}
-         counts.update({"cancelled": 0, "dead": 0, "total": len(self._records)})
-         for record in self._records.values():
-@@ -189,4 +257,72 @@
-         return counts
+         """Record totals for every lifecycle state."""
++        self._sweep_expired()
+         return MessageQuery(list(self._records.values())).state_counts()
  
-     def close(self) -> None:
--        return None
-+        self._persist([])
-+
-+    def _expire_inflight(self) -> None:
-+        changed: list[_Record] = []
-+        for record in list(self._records.values()):
-+            if record.state != "inflight":
-+                continue
-+            if record.visibility_deadline > self._now:
-+                continue
-+            changed.append(record)
-+            if record.delivery_count >= self._max_deliveries:
-+                self._route_dead(record, REASON_VISIBILITY_LIMIT)
-+            else:
-+                record.state = "pending"
-+                record.due_at = record.visibility_deadline
-+                self._wheel.add(record.message_id, record.due_at)
-+        if changed:
-+            self._persist(changed)
-+
-+    def _route_dead(self, record: _Record, reason: str) -> None:
-+        record.state = "dead"
-+        record.dead_reason = reason
-+        record.dead_at = self._now
-+        self._wheel.remove(record.message_id)
-+
-+    def _persist(self, changed: list[_Record]) -> None:
-+        encoded = [self._encode(record) for record in changed]
-+        self._store.save_records(encoded, self._seq, self._id_counter)
-+
-+    def _encode(self, record: _Record) -> dict[str, Any]:
-+        return {
-+            "message_id": record.message_id,
-+            "topic": record.topic,
-+            "payload": record.payload,
-+            "seq": record.seq,
-+            "state": record.state,
-+            "due_at": record.due_at,
-+            "delivery_count": record.delivery_count,
-+            "visibility_deadline": record.visibility_deadline,
-+            "dead_reason": record.dead_reason,
-+            "dead_at": record.dead_at,
-+        }
-+
-+    def _recover(self) -> None:
-+        state = self._store.load()
-+        if not state:
-+            return
-+        self._seq = int(state.get("seq", 0))
-+        self._id_counter = int(state.get("id_counter", 0))
-+        for raw in state.get("records", []):
-+            record = self._decode(raw)
-+            self._records[record.message_id] = record
-+            if record.state == "pending":
-+                self._wheel.add(record.message_id, record.due_at)
-+
-+    def _decode(self, raw: dict[str, Any]) -> _Record:
-+        state = str(raw["state"])
-+        return _Record(
-+            message_id=str(raw["message_id"]),
-+            topic=str(raw["topic"]),
-+            payload=str(raw["payload"]),
-+            seq=int(raw["seq"]),
-+            state=state,
-+            due_at=float(raw["due_at"]),
-+            delivery_count=int(raw["delivery_count"]),
-+            visibility_deadline=float(raw["visibility_deadline"]),
-+            dead_reason=str(raw.get("dead_reason", "")),
-+            dead_at=float(raw.get("dead_at", 0.0)),
-+        )
+     def report(self) -> dict[str, Any]:
 --- a/starter/app/scheduler.py
 +++ b/starter/app/scheduler.py
-@@ -1,42 +1,60 @@
--"""Scheduling helpers for the delay relay channel.
-+"""Timing wheel scheduler and deterministic retry backoff.
+@@ -1,59 +1,60 @@
+ """Scheduling helpers for the delay relay channel.
  
--Starter state: the channel only knows immediate delivery, so the
--backoff helper returns zero and the pending list is a plain scan.
--The feature work replaces this with a real delayed scheduler while
--keeping the public helper signature stable.
-+Pending messages sit in wheel buckets keyed by the whole second of
-+their due time, so finding due work never scans messages that are
-+still far in the future. Backoff grows exponentially per attempt,
-+is capped, and adds jitter derived from a hash of the message id
-+and attempt number, which makes every retry schedule reproducible
-+across restarts and machines.
+-Two pieces live here. ``backoff_delay`` is the public retry
+-delay helper: callers and tests import it directly, so its
+-signature is part of the contract. ``PendingList`` tracks which
+-message identifiers are waiting and when each one becomes due.
++``backoff_delay`` implements the public retry contract: capped
++exponential growth plus a deterministic jitter in the range
++zero to half the base, derived from a SHA-256 digest of the
++message identifier and attempt number. The same inputs always
++produce the same delay, and distinct messages spread apart.
+ 
+-Starter state: retries are immediate, so the backoff helper
+-returns zero, and the pending list is a plain insertion ordered
+-scan that hands back every waiting identifier regardless of the
+-clock. The channel therefore delivers at once today.
++``PendingList`` is a lazy deletion heap keyed by due time. A
++message is only handed to the channel once the virtual clock
++reaches its due time, never before.
  """
  
  from __future__ import annotations
  
 +import hashlib
++import heapq
 +
  
  def backoff_delay(message_id: str, attempt: int, base: float, cap: float) -> float:
 -    """Return the retry delay in seconds for a failed delivery.
 -
--    Contract for the finished feature: the delay grows exponentially
--    with ``attempt`` (starting at 1), is capped at ``cap``, and adds a
--    deterministic jitter derived from ``message_id`` and ``attempt``
--    so the same inputs always produce the same delay. The starter
--    returns zero because retries are immediate today.
+-    Contract for the finished feature: the delay grows
+-    exponentially with ``attempt`` starting at 1, the exponential
+-    part is capped at ``cap``, and a deterministic jitter derived
+-    from ``message_id`` and ``attempt`` is added so the same
+-    inputs always produce the same delay while different
+-    messages spread their retries apart. The starter returns
+-    zero because a nack requeues at once today.
 -    """
 -    return 0.0
-+    """Return the capped exponential delay plus deterministic jitter."""
-+    if attempt < 1:
-+        raise ValueError("attempt starts at 1")
-+    exponential = min(cap, base * 2 ** (attempt - 1))
-+    digest = hashlib.sha256(
-+        ("%s:%d" % (message_id, attempt)).encode("utf-8")
-+    ).digest()
-+    fraction = int.from_bytes(digest[:4], "big") / 0xFFFFFFFF
-+    return exponential + fraction * 0.5 * base
++    """Return the retry delay in seconds for a failed delivery."""
++    step = max(1, int(attempt))
++    exponential = min(float(cap), float(base) * 2 ** (step - 1))
++    seed = ("%s:%d" % (message_id, step)).encode("utf-8")
++    fraction = int(hashlib.sha256(seed).hexdigest()[:8], 16) / 0xFFFFFFFF
++    return exponential + fraction * 0.5 * float(base)
  
  
--class PendingList:
+ class PendingList:
 -    """Insertion ordered list of message ids waiting for delivery."""
-+class TimingWheel:
-+    """Buckets pending message ids by whole due second."""
++    """Due time heap of message ids waiting for delivery."""
  
      def __init__(self) -> None:
--        self._ids: list[str] = []
-+        self._buckets: dict[int, list[str]] = {}
-+        self._slot_of: dict[str, int] = {}
+-        self._entries: list[tuple[str, float]] = []
++        self._heap: list[tuple[float, int, str]] = []
+         self._due: dict[str, float] = {}
++        self._counter = 0
  
      def add(self, message_id: str, due_at: float) -> None:
--        if message_id not in self._ids:
--            self._ids.append(message_id)
-+        self.remove(message_id)
-+        slot = int(due_at // 1)
-+        self._buckets.setdefault(slot, []).append(message_id)
-+        self._slot_of[message_id] = slot
+         """Track one waiting message and its due time."""
+-        if message_id in self._due:
+-            self.remove(message_id)
+-        self._entries.append((message_id, float(due_at)))
++        self._counter += 1
+         self._due[message_id] = float(due_at)
++        heapq.heappush(self._heap, (float(due_at), self._counter, message_id))
  
      def remove(self, message_id: str) -> None:
--        if message_id in self._ids:
--            self._ids.remove(message_id)
-+        slot = self._slot_of.pop(message_id, None)
-+        if slot is None:
-+            return
-+        bucket = self._buckets.get(slot, [])
-+        if message_id in bucket:
-+            bucket.remove(message_id)
-+        if not bucket:
-+            self._buckets.pop(slot, None)
+         """Stop tracking one message, if it was waiting."""
+-        if message_id not in self._due:
+-            return
+-        del self._due[message_id]
+-        self._entries = [
+-            entry for entry in self._entries if entry[0] != message_id
++        self._due.pop(message_id, None)
++
++    def _live_entries(self) -> list[tuple[float, int, str]]:
++        return [
++            entry for entry in self._heap
++            if self._due.get(entry[2]) == entry[0]
+         ]
  
      def due_ids(self, now: float) -> list[str]:
--        return list(self._ids)
-+        horizon = int(now // 1)
-+        due: list[str] = []
-+        for slot in sorted(self._buckets):
-+            if slot <= horizon:
-+                due.extend(self._buckets[slot])
-+        return due
+-        """Identifiers the channel may consider at time ``now``."""
+-        return [message_id for message_id, _due in self._entries]
++        """Identifiers due at or before ``now``, earliest first."""
++        ready = [entry for entry in self._live_entries() if entry[0] <= now]
++        ready.sort()
++        return [message_id for _due, _seq, message_id in ready]
+ 
+     def due_at(self, message_id: str) -> float | None:
+         """Recorded due time for one waiting message."""
+@@ -61,21 +62,22 @@
+ 
+     def next_due_at(self) -> float | None:
+         """Earliest due time among waiting messages."""
+-        if not self._entries:
++        live = self._live_entries()
++        if not live:
+             return None
+-        return min(due for _message_id, due in self._entries)
++        return min(entry[0] for entry in live)
+ 
+     def waiting_count(self, now: float) -> int:
+         """How many waiting messages are not yet due at ``now``."""
+-        return sum(1 for _mid, due in self._entries if due > now)
++        return sum(1 for due in self._due.values() if due > now)
+ 
+     def clear(self) -> None:
+         """Forget every waiting message."""
+-        self._entries = []
++        self._heap = []
+         self._due = {}
  
      def __len__(self) -> int:
--        return len(self._ids)
-+        return len(self._slot_of)
+-        return len(self._entries)
++        return len(self._due)
+ 
+     def __contains__(self, message_id: str) -> bool:
+         return message_id in self._due
+--- a/starter/app/fairness.py
++++ b/starter/app/fairness.py
+@@ -1,13 +1,11 @@
+ """Poll round planning across topics.
+ 
+-A poll round draws from the due candidates the channel hands
+-over, already sorted by due time and publish order. The planner
+-decides which of those candidates fill the round.
+-
+-Starter state: the planner takes candidates in the order given
+-until the round is full. One busy topic can therefore fill
+-every round and a quiet topic waits behind the flood. Per topic
+-quotas and turn taking are part of the finished feature.
++Candidates arrive sorted by due time and publish order. The
++planner groups them into per topic queues, then walks the
++topics in registry order taking one message per topic per pass
++until the round is full or every topic has spent its quota. A
++flood topic is capped at the quota and a quiet topic is served
++in the first pass, so neither can starve the other.
+ """
+ 
+ from __future__ import annotations
+@@ -16,7 +14,7 @@
+ 
+ 
+ class RoundRobinPlanner:
+-    """Chooses the records that fill one poll round."""
++    """Quota capped round-robin choice for one poll round."""
+ 
+     def __init__(self) -> None:
+         self._rounds = 0
+@@ -30,12 +28,46 @@
+         limit: int,
+         topic_order: list[str],
+     ) -> list[MessageRecord]:
+-        """Pick up to ``limit`` records for one poll round."""
++        """Pick up to ``limit`` records, at most quota per topic."""
+         self._rounds += 1
+-        chosen = list(candidates[: max(0, limit)])
++        queues = self._group(candidates)
++        order = self._order(queues, topic_order)
++        counts = {topic: 0 for topic in order}
++        chosen: list[MessageRecord] = []
++        while len(chosen) < limit:
++            progressed = False
++            for topic in order:
++                if len(chosen) >= limit:
++                    break
++                if counts[topic] >= quota_per_topic:
++                    continue
++                if not queues[topic]:
++                    continue
++                chosen.append(queues[topic].pop(0))
++                counts[topic] += 1
++                progressed = True
++            if not progressed:
++                break
+         self._planned += len(chosen)
+         self._last_topics = [record.topic for record in chosen]
+         return chosen
++
++    def _group(
++        self, candidates: list[MessageRecord]
++    ) -> dict[str, list[MessageRecord]]:
++        queues: dict[str, list[MessageRecord]] = {}
++        for record in candidates:
++            queues.setdefault(record.topic, []).append(record)
++        return queues
++
++    def _order(
++        self,
++        queues: dict[str, list[MessageRecord]],
++        topic_order: list[str],
++    ) -> list[str]:
++        order = [topic for topic in topic_order if topic in queues]
++        order += [topic for topic in queues if topic not in order]
++        return order
+ 
+     def topic_counts(self, chosen: list[MessageRecord]) -> dict[str, int]:
+         """How many chosen records each topic contributed."""
 --- a/starter/app/store.py
 +++ b/starter/app/store.py
-@@ -1,25 +1,67 @@
--"""Persistence ledger for the delay relay channel.
-+"""SQLite ledger store (standard library sqlite3).
+@@ -1,19 +1,20 @@
+ """Persistence ledger for the delay relay channel.
  
--Starter state: state lives only in process memory. A restart loses
--delayed and in-flight messages, which is one of the gaps the feature
--work has to close. The finished store must survive process restarts
--using only the Python standard library.
-+Only records that changed are written, one upsert per record inside
-+a single transaction, so acking one message never rewrites the
-+whole ledger. Acked and cancelled tombstones stay as rows, which
-+is what stops those messages from coming back after a restart.
+-The channel writes every record change through this store and
+-reads the ledger back when a new channel opens the same path.
+-Rows are encoded with the codec in ``app.serialization`` so the
+-container format can change without touching record fields.
+-
+-Starter state: rows live only in process memory. The store
+-accepts a path and keeps the save and load shape of a real
+-ledger, but nothing reaches disk, so a restart loses delayed,
+-inflight, and dead messages. Durable restart recovery with
+-only the Python standard library is part of the feature work.
++Rows are stored in a SQLite database at the configured path,
++one JSON encoded record per row, written through on every
++state change. A new channel opening the same path reads every
++row back, so delayed, inflight, and dead messages survive a
++restart with due times, delivery counts, and reason codes,
++while acked and cancelled rows stay terminal. Only the Python
++standard library is used. Without a path the ledger is memory
++only and a new channel starts empty.
  """
  
  from __future__ import annotations
  
 +import json
++import os
 +import sqlite3
-+from pathlib import Path
  from typing import Any
  
+ from app.records import MessageRecord
+@@ -21,7 +22,7 @@
  
--class MemoryStore:
--    """In-process ledger with the save and load shape of a real store."""
-+class SqliteLedgerStore:
-+    """Per-record ledger backed by a local SQLite database file."""
+ 
+ class SnapshotStore:
+-    """In-process ledger with the shape of a durable store."""
++    """SQLite backed ledger with write-through record rows."""
  
      def __init__(self, path: str | None = None) -> None:
          self.path = path
--        self._state: dict[str, Any] | None = None
+@@ -29,11 +30,34 @@
+         self._meta_text = encode_meta(0, 0)
+         self._writes = 0
+         self._loads = 0
 +        self._conn: sqlite3.Connection | None = None
 +        if path is not None:
-+            Path(path).parent.mkdir(parents=True, exist_ok=True)
++            parent = os.path.dirname(os.path.abspath(path))
++            os.makedirs(parent, exist_ok=True)
 +            self._conn = sqlite3.connect(path)
 +            self._conn.execute("PRAGMA journal_mode=WAL")
 +            self._conn.execute("PRAGMA synchronous=NORMAL")
 +            self._conn.execute(
-+                "CREATE TABLE IF NOT EXISTS records "
++                "CREATE TABLE IF NOT EXISTS relay_rows "
 +                "(message_id TEXT PRIMARY KEY, body TEXT NOT NULL)"
 +            )
 +            self._conn.execute(
-+                "CREATE TABLE IF NOT EXISTS meta "
-+                "(key TEXT PRIMARY KEY, value INTEGER NOT NULL)"
++                "CREATE TABLE IF NOT EXISTS relay_meta "
++                "(name TEXT PRIMARY KEY, body TEXT NOT NULL)"
 +            )
 +            self._conn.commit()
  
-     def load(self) -> dict[str, Any] | None:
--        return self._state
-+        if self._conn is None:
-+            return None
-+        rows = self._conn.execute("SELECT body FROM records").fetchall()
-+        if not rows:
-+            return None
-+        meta = dict(self._conn.execute("SELECT key, value FROM meta").fetchall())
-+        return {
-+            "seq": int(meta.get("seq", 0)),
-+            "id_counter": int(meta.get("id_counter", 0)),
-+            "records": [json.loads(row[0]) for row in rows],
-+        }
+     def upsert(self, record: MessageRecord) -> None:
+         """Store the current state of one record row."""
+-        self._rows[record.message_id] = record_to_dict(record)
++        row = record_to_dict(record)
++        self._rows[record.message_id] = row
+         self._writes += 1
++        if self._conn is not None:
++            self._conn.execute(
++                "INSERT OR REPLACE INTO relay_rows VALUES (?, ?)",
++                (record.message_id, json.dumps(row, sort_keys=True)),
++            )
++            self._conn.commit()
  
--    def save(self, state: dict[str, Any]) -> None:
--        self._state = state
-+    def save_records(
-+        self, records: list[dict[str, Any]], seq: int, id_counter: int
-+    ) -> None:
+     def upsert_many(self, records: list[MessageRecord]) -> int:
+         """Store a batch of record rows, returning the count."""
+@@ -44,16 +68,36 @@
+     def load_rows(self) -> list[dict[str, Any]]:
+         """Rows available to a newly constructed channel."""
+         self._loads += 1
+-        return []
 +        if self._conn is None:
-+            return
-+        self._conn.executemany(
-+            "INSERT OR REPLACE INTO records (message_id, body) VALUES (?, ?)",
-+            [
-+                (record["message_id"], json.dumps(record, sort_keys=True))
-+                for record in records
-+            ],
++            return []
++        cursor = self._conn.execute("SELECT body FROM relay_rows")
++        rows = [json.loads(body) for (body,) in cursor.fetchall()]
++        for row in rows:
++            self._rows[str(row["message_id"])] = row
++        return rows
+ 
+     def save_meta(self, seq: int, counter: int) -> None:
+         """Store channel sequence metadata alongside the rows."""
+         self._meta_text = encode_meta(seq, counter)
+         self._writes += 1
++        if self._conn is not None:
++            self._conn.execute(
++                "INSERT OR REPLACE INTO relay_meta VALUES (?, ?)",
++                ("channel", self._meta_text),
++            )
++            self._conn.commit()
+ 
+     def load_meta(self) -> tuple[int, int]:
+         """Sequence metadata available to a new channel."""
+-        return decode_meta(encode_meta(0, 0))
++        if self._conn is None:
++            return decode_meta(encode_meta(0, 0))
++        cursor = self._conn.execute(
++            "SELECT body FROM relay_meta WHERE name = ?", ("channel",)
 +        )
-+        self._conn.executemany(
-+            "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-+            [("seq", seq), ("id_counter", id_counter)],
-+        )
-+        self._conn.commit()
++        found = cursor.fetchone()
++        if found is None:
++            return decode_meta(encode_meta(0, 0))
++        return decode_meta(str(found[0]))
+ 
+     def describe(self) -> dict[str, Any]:
+         """Store counters for health reporting."""
+@@ -62,9 +106,11 @@
+             "rows_held": len(self._rows),
+             "writes": self._writes,
+             "loads": self._loads,
+-            "durable": False,
++            "durable": self.path is not None,
+         }
+ 
+     def close(self) -> None:
+-        """Release store resources. The starter holds none."""
+-        return None
++        """Release the database connection, if one is open."""
++        if self._conn is not None:
++            self._conn.close()
++            self._conn = None
+--- a/starter/app/lifecycle.py
++++ b/starter/app/lifecycle.py
+@@ -13,7 +13,7 @@
+ 
+ ALLOWED_TRANSITIONS: dict[str, tuple[str, ...]] = {
+     PENDING: (INFLIGHT, CANCELLED),
+-    INFLIGHT: (ACKED, PENDING, DEAD),
++    INFLIGHT: (ACKED, CANCELLED, PENDING, DEAD),
+     ACKED: (),
+     CANCELLED: (),
+     DEAD: (),

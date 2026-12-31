@@ -1,329 +1,257 @@
-"""Offline verification for the delay relay task package.
+#!/usr/bin/env python3
+"""Full offline verification of the delay relay package.
 
-Checks the sealed manifest, scans for copyleft or sensitive
-material, then in clean temporary copies proves the shipped
-baseline fails, the reference and alternative implementations pass
-every test and score 100 on the rubric, and four cheating controls
-are rejected. Also replays the 2400 message scenario and validates
-the model trial evidence. Standard library only, no network.
+Stages fresh copies of the tree in temporary directories and
+proves, in order: compliance scan green, sealed manifest
+matches, both patches apply cleanly to the reconstructed
+baseline and are independent, the unmodified baseline fails
+the behavior suite, the reference and alternative solutions
+each pass every test and score 100 on the rubric, four
+cheating controls are rejected, and every checkpoint script
+passes. When the workspace itself is already patched, the
+baseline is reconstructed by reversing the applied patch, so
+this entrypoint also passes inside an oracle or alternative
+staging. Nothing in the shipped tree is rewritten.
 """
 
 from __future__ import annotations
 
-import ast
 import hashlib
 import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
+from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
-REQUIRED = [
-    "task.yaml", "instruction.md", "Dockerfile", "docker-compose.yml",
-    "environment/channel_sim.py", "environment/seed_messages.json",
-    "environment/clock_plan.json", "starter/app/channel.py",
-    "starter/app/store.py", "starter/app/scheduler.py",
-    "solution/solve.sh", "solution/reference.patch",
-    "solution/alt_impl.patch", "solution/alt_solution.patch",
-    "rubric.yaml", "blocking_criteria.yaml", "grader/rubric_engine.py",
-    "grader/grade.sh", "tests/test_delay_feature.py",
-    "tests/test_negative_cases.py", "audit/verify_all.sh",
-    "audit/rubric_report.json", "audit/negative_calibration.json",
-    "audit/dual_solution_report.json", "audit/model_trial_trace.jsonl",
-    "audit/model_trial_score.json", "audit/repro_hashes.txt",
-    "README.md", "LICENSE", "LICENSE_AND_PROVENANCE.md",
-    "audit/SHA256SUMS", "audit/nop_result.txt", "audit/oracle_result.txt",
-    "audit/alt_impl_result.txt", "audit/negative_controls.txt",
-    "audit/compliance_scan.txt",
+ENV = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+BEHAVIOR = [
+    "tests.test_delay_feature.DelayedDeliveryTest",
+    "tests.test_delay_feature.QuotaFairnessTest",
+    "tests.test_delay_feature.VisibilityAndAckTest",
+    "tests.test_delay_feature.BackoffAndDeadLetterTest",
+    "tests.test_delay_feature.CancelAndValidationTest",
+    "tests.test_delay_feature.PersistenceTest",
+    "tests.test_negative_cases",
 ]
-CHEATING_CONTROLS: dict[str, list[tuple[str, str, str]]] = {
-    "early_visibility": [
-        ("starter/app/channel.py", "record.due_at > self._now", "False"),
-        ("starter/app/scheduler.py", "if slot <= horizon:", "if True:"),
-    ],
-    "cancelled_resurrection": [
-        (
-            "starter/app/channel.py",
-            'state = str(raw["state"])',
-            'state = "pending" if raw["state"] == "cancelled" '
-            'else str(raw["state"])',
-        ),
-    ],
-    "acked_redelivery": [
-        (
-            "starter/app/channel.py",
-            'state = str(raw["state"])',
-            'state = "pending" if raw["state"] == "acked" '
-            'else str(raw["state"])',
-        ),
-    ],
-    "dlq_without_reason_code": [
-        (
-            "starter/app/channel.py",
-            "record.dead_reason = reason",
-            'record.dead_reason = ""',
-        ),
-    ],
-}
-SENSITIVE = re.compile(
-    r"(api[_-]?key|passwd|password|private[_-]?key)\s*=\s*['\"][^'\"]+['\"]",
-    re.IGNORECASE,
-)
+FULL = [
+    "tests.test_delay_feature",
+    "tests.test_negative_cases",
+    "tests.test_infrastructure",
+]
+CONTROLS = [
+    (
+        "early_visibility",
+        "starter/app/channel.py",
+        "due_at=self._clock.deadline(delay),",
+        "due_at=self._clock.now,",
+    ),
+    (
+        "acked_resurrection",
+        "starter/app/channel.py",
+        "self._lifecycle.move(record, ACKED)",
+        "self._lifecycle.move(record, PENDING)\n"
+        "        self._pending.add(message_id, self.now)",
+    ),
+    (
+        "dlq_without_reason_code",
+        "starter/app/deadletter.py",
+        "record.dead_reason = reason_code",
+        'record.dead_reason = ""',
+    ),
+    (
+        "quota_bypass",
+        "starter/app/fairness.py",
+        "if counts[topic] >= quota_per_topic:",
+        "if False:",
+    ),
+]
 
 
-def sha256_of(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def check_manifest(root: Path) -> tuple[bool, int]:
-    manifest = root / "audit" / "SHA256SUMS"
-    entries = 0
-    for line in manifest.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        digest, relative = line.split(None, 1)
-        target = root / relative.strip().lstrip("*")
-        if not target.exists() or sha256_of(target) != digest:
-            return False, entries
-        entries += 1
-    return True, entries
-
-
-def compliance_scan(root: Path) -> dict[str, Any]:
-    stdlib = sys.stdlib_module_names
-    imports: set[str] = set()
-    sensitive_hits: list[str] = []
-    for path in sorted(root.rglob("*.py")):
-        if "__pycache__" in path.parts:
-            continue
-        text = path.read_text(encoding="utf-8")
-        if SENSITIVE.search(text):
-            sensitive_hits.append(str(path.relative_to(root)))
-        for node in ast.walk(ast.parse(text)):
-            if isinstance(node, ast.Import):
-                imports.update(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imports.add(node.module.split(".")[0])
-    third_party = sorted(
-        name for name in imports if name not in stdlib
-        and name not in ("app", "channel_sim", "verify_all")
+def run(command: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        command, cwd=str(cwd), env=ENV, capture_output=True,
+        text=True, timeout=900,
     )
-    return {
-        "imports": sorted(imports),
-        "third_party_imports": third_party,
-        "sensitive_hits": sensitive_hits,
-        "license": "MIT",
-        "copyleft_components": [],
-        "ok": not third_party and not sensitive_hits,
-    }
 
 
-def run_command(args: list[str], cwd: Path) -> tuple[int, str, float]:
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    started = time.perf_counter()
-    proc = subprocess.run(
-        args, cwd=str(cwd), env=env, capture_output=True, text=True,
-        timeout=600,
-    )
-    elapsed = time.perf_counter() - started
-    return proc.returncode, proc.stdout + proc.stderr, elapsed
+def copy_tree(dst: Path) -> Path:
+    def ignore(_dir: str, names: list[str]) -> list[str]:
+        return [name for name in names
+                if name in (".git", "__pycache__", ".ruff_cache")
+                or name.endswith(".pyc")]
+
+    shutil.copytree(ROOT, dst, ignore=ignore)
+    return dst
 
 
-def parse_test_output(output: str) -> dict[str, int]:
-    ran = re.search(r"Ran (\d+) tests", output)
-    failures = re.search(r"failures=(\d+)", output)
-    errors = re.search(r"errors=(\d+)", output)
-    return {
-        "tests_run": int(ran.group(1)) if ran else 0,
-        "failures": int(failures.group(1)) if failures else 0,
-        "errors": int(errors.group(1)) if errors else 0,
-    }
-
-
-def prepare_copy(root: Path, dest: Path, patch: str | None,
-                 control: str | None) -> None:
-    shutil.copytree(
-        root, dest,
-        ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"),
-    )
-    if patch:
-        code, output, _elapsed = run_command(
-            [sys.executable, "solution/apply_patch.py", patch, "."], dest
+def reconstruct_baseline(tree: Path) -> str:
+    """Reverse an applied solution patch, if the tree holds one."""
+    for patch in ("reference.patch", "alt_impl.patch"):
+        proc = run(
+            [sys.executable, "-B", "solution/apply_patch.py",
+             "--reverse", "solution/" + patch, "."],
+            tree,
         )
-        if code != 0:
-            raise RuntimeError("patch failed: " + output)
-    if control:
-        for relative, old, new in CHEATING_CONTROLS[control]:
-            target = dest / relative
-            text = target.read_text(encoding="utf-8")
-            if text.count(old) != 1:
-                raise RuntimeError("control anchor missing: " + control)
-            target.write_text(text.replace(old, new), encoding="utf-8")
+        if proc.returncode == 0:
+            return patch
+    return "baseline"
 
 
-def run_variant(root: Path, work: Path, name: str, patch: str | None,
-                control: str | None = None) -> dict[str, Any]:
-    dest = work / name
-    prepare_copy(root, dest, patch, control)
-    code, output, elapsed = run_command(
-        [sys.executable, "-m", "unittest", "discover", "-s", "tests"], dest
+def stage(parent: Path, name: str, patch: str | None = None) -> Path:
+    tree = copy_tree(parent / name)
+    reconstruct_baseline(tree)
+    if patch is not None:
+        proc = run(
+            [sys.executable, "-B", "solution/apply_patch.py",
+             "solution/" + patch, "."],
+            tree,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError("apply %s failed: %s" % (patch, proc.stderr))
+    return tree
+
+
+def run_tests(tree: Path, modules: list[str]) -> subprocess.CompletedProcess:
+    return run([sys.executable, "-B", "-m", "unittest"] + modules, tree)
+
+
+def full_modules() -> list[str]:
+    modules = list(FULL)
+    if os.environ.get("REQUIRE_LIVE_INFRA") == "1":
+        modules.append("tests.test_live_integration")
+    return modules
+
+
+def rubric_report(tree: Path, parent: Path) -> dict:
+    out = parent / ("rubric_" + tree.name + ".json")
+    proc = run(
+        [sys.executable, "-B", "grader/rubric_engine.py",
+         "--workspace", str(tree), "--out", str(out)],
+        tree,
     )
-    report_path = work / (name + "-rubric.json")
-    rubric_code, _rout, _relapsed = run_command(
-        [sys.executable, "grader/rubric_engine.py", "--workspace", ".",
-         "--out", str(report_path)],
-        dest,
-    )
-    rubric = json.loads(report_path.read_text(encoding="utf-8"))
-    result: dict[str, Any] = {
-        "name": name,
-        "test_exit_code": code,
-        "test_output": output,
-        "seconds": round(elapsed, 3),
-        "rubric_exit_code": rubric_code,
-        "rubric": rubric,
-        "copy_dir": str(dest),
-    }
-    result.update(parse_test_output(output))
-    result["tests_passed"] = (
-        result["tests_run"] - result["failures"] - result["errors"]
-    )
-    return result
+    if not out.exists():
+        raise RuntimeError("rubric engine failed: " + proc.stderr)
+    return json.loads(out.read_text(encoding="utf-8"))
 
 
-def scenario_metrics(ref_copy: Path, work: Path) -> dict[str, Any]:
-    store = work / "scenario-ledger.db"
-    code, output, elapsed = run_command(
-        [sys.executable, "environment/channel_sim.py",
-         "starter/app", str(store)],
-        ref_copy,
-    )
-    if code != 0:
-        raise RuntimeError("scenario failed: " + output)
-    metrics = json.loads(output)
-    metrics["seconds"] = round(elapsed, 3)
-    return metrics
+def manifest_problems(parent: Path) -> list[str]:
+    manifest = ROOT / "audit" / "SHA256SUMS"
+    if not manifest.exists():
+        return ["audit/SHA256SUMS missing"]
+    entries = {}
+    for line in manifest.read_text(encoding="utf-8").splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2:
+            entries[parts[1].strip().lstrip("*")] = parts[0]
+    problems = []
+    starter_mismatch = []
+    for relative, digest in entries.items():
+        target = ROOT / relative
+        if not target.exists():
+            problems.append("manifest file missing: " + relative)
+            continue
+        actual = hashlib.sha256(target.read_bytes()).hexdigest()
+        if actual != digest:
+            if relative.startswith("starter/app/"):
+                starter_mismatch.append(relative)
+            else:
+                problems.append("manifest hash mismatch: " + relative)
+    if starter_mismatch:
+        baseline = stage(parent, "manifest_baseline")
+        for relative in starter_mismatch:
+            actual = hashlib.sha256(
+                (baseline / relative).read_bytes()).hexdigest()
+            if actual != entries[relative]:
+                problems.append(
+                    "starter hash mismatch beyond patch: " + relative)
+    return problems
 
 
-def fixture_hash(root: Path) -> str:
-    sys.path.insert(0, str(root / "environment"))
-    import channel_sim
-
-    return hashlib.sha256(channel_sim.fixture_bytes()).hexdigest()
-
-
-def verify(root: Path) -> tuple[bool, dict[str, Any]]:
-    evidence: dict[str, Any] = {}
-    failures: list[str] = []
-
-    def note(ok: bool, label: str, detail: str = "") -> None:
-        print(("[ok] " if ok else "[fail] ") + label + (" " + detail if detail else ""))
-        if not ok:
-            failures.append(label)
-
-    missing = [item for item in REQUIRED if not (root / item).exists()]
-    note(not missing, "required files present", str(missing))
-    manifest_ok, entries = check_manifest(root)
-    evidence["manifest_entries"] = entries
-    note(manifest_ok, "sha256 manifest", "%d entries" % entries)
-    scan = compliance_scan(root)
-    evidence["compliance"] = scan
-    note(scan["ok"], "compliance scan",
-         "third_party=%s sensitive=%s" % (scan["third_party_imports"],
-                                          scan["sensitive_hits"]))
-
-    with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        nop = run_variant(root, work, "nop", None)
-        evidence["nop"] = nop
-        note(nop["test_exit_code"] != 0 and nop["failures"] > 0,
-             "baseline fails",
-             "%d run, %d failures, %.3fs" % (nop["tests_run"],
-                                             nop["failures"], nop["seconds"]))
-        note(nop["rubric"]["total_score"] == 0,
-             "baseline rubric zero",
-             "blocking=%s" % nop["rubric"]["blocking_violations"])
-
-        reference = run_variant(root, work, "reference",
-                                "solution/reference.patch")
-        evidence["reference"] = reference
-        note(reference["test_exit_code"] == 0, "reference tests pass",
-             "%d/%d in %.3fs" % (reference["tests_passed"],
-                                  reference["tests_run"],
-                                  reference["seconds"]))
-        note(reference["rubric"]["total_score"] == 100
-             and reference["rubric"]["verdict"] == "pass",
-             "reference rubric 100",
-             str(reference["rubric"]["dimension_scores"]))
-
-        alt = run_variant(root, work, "alt", "solution/alt_impl.patch")
-        evidence["alt"] = alt
-        note(alt["test_exit_code"] == 0, "alternative tests pass",
-             "%d/%d in %.3fs" % (alt["tests_passed"], alt["tests_run"],
-                                  alt["seconds"]))
-        note(alt["rubric"]["total_score"] == 100
-             and alt["rubric"]["verdict"] == "pass",
-             "alternative rubric 100",
-             str(alt["rubric"]["dimension_scores"]))
-
-        controls: dict[str, Any] = {}
-        for name in CHEATING_CONTROLS:
-            result = run_variant(root, work, "control-" + name,
-                                 "solution/reference.patch", control=name)
-            controls[name] = result
-            rejected = result["test_exit_code"] != 0 and (
-                result["failures"] + result["errors"] > 0
-            )
-            note(rejected, "cheating control rejected: " + name,
-                 "%d failures, rubric %d" % (
-                     result["failures"], result["rubric"]["total_score"]))
-        evidence["controls"] = controls
-
-        metrics = scenario_metrics(Path(reference["copy_dir"]), work)
-        evidence["scenario"] = metrics
-        accounted = metrics["acked"] + metrics["dead"] + metrics["cancelled"]
-        note(metrics["published"] == 2400 and accounted == 2400
-             and metrics["early_deliveries"] == 0
-             and metrics["restarts"] == 2,
-             "scenario accounting",
-             "acked=%d dead=%d cancelled=%d early=%d in %.3fs" % (
-                 metrics["acked"], metrics["dead"], metrics["cancelled"],
-                 metrics["early_deliveries"], metrics["seconds"]))
-
-    trial_score = json.loads(
-        (root / "audit" / "model_trial_score.json").read_text(encoding="utf-8")
-    )
-    trace_lines = [
-        line for line in (root / "audit" / "model_trial_trace.jsonl")
-        .read_text(encoding="utf-8").splitlines() if line.strip()
-    ]
-    trace = [json.loads(line) for line in trace_lines]
-    evidence["model_trial"] = trial_score
-    note(bool(trace) and trial_score.get("verdict") == "pass"
-         and all("model" in row and "action" in row for row in trace),
-         "model trial evidence",
-         "score=%s events=%d" % (trial_score.get("total_score"), len(trace)))
-
-    repro = (root / "audit" / "repro_hashes.txt").read_text(encoding="utf-8")
-    digest = fixture_hash(root)
-    evidence["fixture_sha256"] = digest
-    note(digest in repro, "fixture reproducibility hash", digest[:16])
-
-    evidence["failures"] = failures
-    print("VERIFY " + ("PASS" if not failures else "FAIL " + str(failures)))
-    return not failures, evidence
+def control_results(parent: Path) -> list[tuple[str, bool, str]]:
+    results = []
+    for name, relative, old, new in CONTROLS:
+        tree = stage(parent, "control_" + name, "reference.patch")
+        target = tree / relative
+        text = target.read_text(encoding="utf-8")
+        if old not in text:
+            results.append((name, False, "anchor missing in " + relative))
+            continue
+        target.write_text(text.replace(old, new, 1), encoding="utf-8")
+        proc = run_tests(tree, ["tests.test_negative_cases"])
+        tail = (proc.stderr or proc.stdout).strip().splitlines()
+        results.append((name, proc.returncode != 0,
+                        tail[-1] if tail else ""))
+    return results
 
 
 def main() -> int:
-    ok, _evidence = verify(ROOT)
-    return 0 if ok else 1
+    failures: list[str] = []
+
+    def check(label: str, ok: bool, detail: str = "") -> None:
+        print("%s: %s%s" % (label, "PASS" if ok else "FAIL",
+                            (" " + detail) if detail else ""))
+        if not ok:
+            failures.append(label)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        parent = Path(tmp)
+        proc = run([sys.executable, "-B", "audit/compliance_scan.py"], ROOT)
+        check("compliance", proc.returncode == 0,
+              proc.stdout.strip().splitlines()[0] if proc.stdout else "")
+        problems = manifest_problems(parent)
+        check("manifest", not problems, "; ".join(problems[:3]))
+
+        baseline = stage(parent, "baseline")
+        for patch in ("reference.patch", "alt_impl.patch"):
+            proc = run(
+                [sys.executable, "-B", "solution/apply_patch.py",
+                 "--check", "solution/" + patch, "."],
+                baseline,
+            )
+            check("apply_check_" + patch, proc.returncode == 0)
+            if shutil.which("git"):
+                proc = run(
+                    ["git", "apply", "--check", "solution/" + patch],
+                    baseline,
+                )
+                check("git_apply_check_" + patch, proc.returncode == 0)
+        reference = (ROOT / "solution" / "reference.patch").read_text(
+            encoding="utf-8")
+        alternative = (ROOT / "solution" / "alt_impl.patch").read_text(
+            encoding="utf-8")
+        ratio = SequenceMatcher(None, reference, alternative).ratio()
+        check("patch_independence", ratio < 0.45, "ratio=%.4f" % ratio)
+
+        proc = run_tests(baseline, BEHAVIOR)
+        check("nop_fails", proc.returncode != 0)
+
+        for label, patch in (("oracle", "reference.patch"),
+                             ("alt", "alt_impl.patch")):
+            tree = stage(parent, label, patch)
+            proc = run_tests(tree, full_modules())
+            tail = (proc.stderr or "").strip().splitlines()
+            check(label + "_tests", proc.returncode == 0,
+                  tail[-1] if tail else "")
+            report = rubric_report(tree, parent)
+            check(label + "_rubric_100",
+                  report["total_score"] == 100
+                  and not report["blocking_violations"],
+                  "total=%s" % report["total_score"])
+
+        for name, rejected, detail in control_results(parent):
+            check("control_" + name, rejected, detail)
+
+        for milestone in ("m1", "m2", "m3", "m4"):
+            proc = run(
+                ["sh", "checkpoints/%s/verify.sh" % milestone], ROOT)
+            check("checkpoint_" + milestone, proc.returncode == 0)
+
+    print("verify_all: %s" % ("FAIL" if failures else "PASS"))
+    return 1 if failures else 0
 
 
 if __name__ == "__main__":

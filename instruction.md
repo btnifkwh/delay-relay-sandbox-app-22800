@@ -1,14 +1,30 @@
 # Delay relay: delayed delivery, retry backoff, dead letters, fair quotas
 
+Package version 3.0.0.
+
 You are extending a single-node message channel. Today `starter/app/`
 only supports immediate delivery: a published message is visible at
 once, a nack requeues it at once, one busy topic can fill every poll
 round, nothing survives a restart, and poison messages loop forever.
 
-Implement the six capabilities below by editing only files under
-`starter/app/`. Keep every public signature exactly as shipped. Use
-only the Python standard library. Time is a virtual clock: it moves
-only when `advance(seconds)` is called, and it never moves backward.
+Implement the capabilities below by editing only files under
+`starter/app/`. Keep every public signature exactly as shipped.
+Inside `starter/app/` use only the Python standard library; the
+rubric rejects other imports there. Time is a virtual clock: it
+moves only when `advance(seconds)` is called, and it never moves
+backward.
+
+The wider package also ships a service layer under
+`service/relay_service/` that wraps the channel, mirrors every
+operation into a Postgres event ledger through the pinned pg8000
+driver, and caches channel statistics in Redis through the pinned
+redis driver. The compose stack runs Postgres 16.4, Redis 7.2, an
+API service exposing GET /health and GET /stats plus JSON POST
+endpoints for publish, poll, ack, nack, cancel, and advance, a
+solve service running the deterministic live workload, and a
+verify service judging the current workspace tree against the
+live stores. The service layer is fixed infrastructure: do not
+edit it, and do not import its drivers from `starter/app/`.
 
 ## Public interface (unchanged)
 
@@ -80,7 +96,7 @@ and `dead_at`. Message states are `pending`, `inflight`, `acked`,
 
 6. Persistence and restart recovery. When `store_path` is given,
    every state change is written to that path using only the
-   standard library. Constructing a new `DelayChannel` with the same
+   standard library inside `starter/app/`. Constructing a new `DelayChannel` with the same
    `store_path` recovers delayed, pending, inflight, and dead
    messages with their due times, delivery counts, and reason codes.
    Acked and cancelled messages never come back after a restart.
@@ -106,6 +122,6 @@ were acked, dead-lettered, and cancelled, plus any early delivery.
 ## Scope rules
 
 Edit only `starter/app/`. Do not modify `environment/`, `tests/`,
-`grader/`, `rubric.yaml`, or `blocking_criteria.yaml`. Grading reads
+`grader/`, `service/`, `rubric.yaml`, or `blocking_criteria.yaml`. Grading reads
 behavior through the public interface plus the rubric checks; any
 internal design that satisfies the contract passes.

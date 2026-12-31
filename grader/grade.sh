@@ -5,5 +5,6 @@ set -eu
 cd "$(dirname "$0")/.."
 WORKSPACE="${1:-.}"
 OUT="${2:-/tmp/rubric_report.json}"
-PYTHONDONTWRITEBYTECODE=1 python3 grader/rubric_engine.py \
+export PYTHONDONTWRITEBYTECODE=1
+python3 -B grader/rubric_engine.py \
   --workspace "$WORKSPACE" --out "$OUT"

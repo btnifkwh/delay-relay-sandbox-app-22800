@@ -1,24 +1,31 @@
-Alternative solution result
-{
-  "blocking_violations": [],
-  "dimension_scores": {
-    "change_scope": 20,
-    "code_quality": 35,
-    "code_standards": 15,
-    "test_quality": 30
-  },
-  "errors": 0,
-  "failures": 0,
-  "rubric_total": 100,
-  "rubric_verdict": "pass",
-  "seconds": 0.548,
-  "test_exit_code": 0,
-  "tests_passed": 36,
-  "tests_run": 36
-}
-
-....................................
+alt solution result
+returncode=0
+................./usr/lib/python3.12/unittest/case.py:589: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmpikrc4lkc/ledger.json' mode='a' encoding='utf-8'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+./usr/lib/python3.12/unittest/case.py:589: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmp89dqrhvb/ledger.json' mode='a' encoding='utf-8'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+./usr/lib/python3.12/unittest/case.py:589: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmpqe29474f/ledger.json' mode='a' encoding='utf-8'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+..../tmp/tmpvfr2lzwv/alt/environment/channel_sim.py:123: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmp741kglqe/ledger.json' mode='a' encoding='utf-8'>
+  channel = channel_class(
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+/tmp/tmpvfr2lzwv/alt/tests/test_delay_feature.py:275: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmp741kglqe/ledger.json' mode='a' encoding='utf-8'>
+  result = channel_sim.run_scenario(str(ROOT / "starter" / "app"), store)
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+..../usr/lib/python3.12/unittest/case.py:589: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmppw79p872/ledger.json' mode='a' encoding='utf-8'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+./usr/lib/python3.12/unittest/case.py:589: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmp30_us1qd/ledger.json' mode='a' encoding='utf-8'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+.../usr/lib/python3.12/unittest/case.py:589: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmpaboredjd/ledger.json' mode='a' encoding='utf-8'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+................
 ----------------------------------------------------------------------
-Ran 36 tests in 0.447s
+Ran 47 tests in 1.736s
 
 OK

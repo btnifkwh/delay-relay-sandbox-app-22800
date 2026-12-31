@@ -1,0 +1,8 @@
+equivalent local live integration (no Docker daemon in sandbox)
+postgres 16.2 binary over TCP, redis-server binary over TCP
+api health database=True cache=True
+workload rc=0 delivered=30 ledger_events=91
+live_verify rc=0 (oracle staging, live suite included)
+compose stack for host audit: db postgres:16.4-alpine, cache
+redis:7.2-alpine, api health endpoint, solve workload, verify
+state sensitive live_verify on the internal bridge network

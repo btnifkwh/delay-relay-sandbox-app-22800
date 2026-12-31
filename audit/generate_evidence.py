@@ -1,8 +1,11 @@
-"""Regenerate measured audit evidence from real runs.
+#!/usr/bin/env python3
+"""Regenerate measured evidence files under audit/.
 
-Runs the baseline, reference, alternative, and cheating controls in
-clean temporary copies and writes the logs and JSON reports under
-audit/. Run audit/make_manifest.py afterwards to reseal the tree.
+Runs the baseline, reference, alternative, and cheating
+control stagings for real and writes their measured outcomes.
+Run manually after the last code change, before resealing the
+manifest. Verification entrypoints never call this script, so
+sealed evidence is never rewritten during a verify run.
 """
 
 from __future__ import annotations
@@ -11,136 +14,97 @@ import hashlib
 import json
 import sys
 import tempfile
+from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import verify_all  # noqa: E402
 
-ROOT = verify_all.ROOT
+import verify_all as va  # noqa: E402
+
+ROOT = va.ROOT
 AUDIT = ROOT / "audit"
 
 
-def variant_summary(result: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "tests_run": result["tests_run"],
-        "tests_passed": result["tests_passed"],
-        "failures": result["failures"],
-        "errors": result["errors"],
-        "test_exit_code": result["test_exit_code"],
-        "seconds": result["seconds"],
-        "rubric_total": result["rubric"]["total_score"],
-        "rubric_verdict": result["rubric"]["verdict"],
-        "dimension_scores": result["rubric"]["dimension_scores"],
-        "blocking_violations": result["rubric"]["blocking_violations"],
-    }
-
-
-def write_log(name: str, title: str, result: dict[str, Any]) -> None:
-    summary = variant_summary(result)
-    lines = [title, json.dumps(summary, indent=2, sort_keys=True), "",
-             result["test_output"].rstrip(), ""]
-    (AUDIT / name).write_text("\n".join(lines), encoding="utf-8")
+def write_log(name: str, title: str, proc) -> None:
+    body = (proc.stdout or "") + (proc.stderr or "")
+    text = "%s\nreturncode=%d\n%s" % (title, proc.returncode, body)
+    (AUDIT / name).write_text(text, encoding="utf-8")
 
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
-        work = Path(tmp)
-        nop = verify_all.run_variant(ROOT, work, "nop", None)
-        reference = verify_all.run_variant(
-            ROOT, work, "reference", "solution/reference.patch")
-        alt = verify_all.run_variant(
-            ROOT, work, "alt", "solution/alt_impl.patch")
-        controls = {}
-        for name in verify_all.CHEATING_CONTROLS:
-            controls[name] = verify_all.run_variant(
-                ROOT, work, "control-" + name,
-                "solution/reference.patch", control=name)
-        metrics = verify_all.scenario_metrics(
-            Path(reference["copy_dir"]), work)
+        parent = Path(tmp)
+        baseline = va.stage(parent, "baseline")
+        nop = va.run_tests(baseline, va.BEHAVIOR)
+        write_log("nop_result.txt",
+                  "Baseline (unmodified starter) result", nop)
 
-    write_log("nop_result.txt", "Baseline (unmodified starter) result", nop)
-    write_log("oracle_result.txt", "Reference solution result", reference)
-    write_log("alt_impl_result.txt", "Alternative solution result", alt)
+        reports = {}
+        for label, patch, log_name in (
+            ("oracle", "reference.patch", "oracle_result.txt"),
+            ("alt", "alt_impl.patch", "alt_impl_result.txt"),
+        ):
+            tree = va.stage(parent, label, patch)
+            proc = va.run_tests(tree, va.full_modules())
+            write_log(log_name, "%s solution result" % label, proc)
+            reports[label] = va.rubric_report(tree, parent)
 
-    control_lines = ["Cheating controls, each must be rejected", ""]
-    calibration: dict[str, Any] = {"controls": {}}
-    for name, result in controls.items():
-        summary = variant_summary(result)
-        summary["rejected"] = result["test_exit_code"] != 0
-        calibration["controls"][name] = summary
-        control_lines.append(name + " " + json.dumps(summary, sort_keys=True))
-        control_lines.append(result["test_output"].rstrip())
-        control_lines.append("")
-    calibration["baseline"] = variant_summary(nop)
-    calibration["all_rejected"] = all(
-        row["rejected"] for row in calibration["controls"].values())
-    (AUDIT / "negative_controls.txt").write_text(
-        "\n".join(control_lines), encoding="utf-8")
-    (AUDIT / "negative_calibration.json").write_text(
-        json.dumps(calibration, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8")
+        controls = va.control_results(parent)
+        lines = ["Negative controls (each must be rejected)"]
+        for name, rejected, detail in controls:
+            lines.append("%s rejected=%s %s" % (name, rejected, detail))
+        (AUDIT / "negative_controls.txt").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8")
+        (AUDIT / "negative_calibration.json").write_text(
+            json.dumps(
+                [{"control": name, "rejected": rejected}
+                 for name, rejected, _detail in controls],
+                indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
 
-    (AUDIT / "rubric_report.json").write_text(
-        json.dumps(reference["rubric"], indent=2, sort_keys=True) + "\n",
-        encoding="utf-8")
-    dual = {
-        "reference": variant_summary(reference),
-        "alternative": variant_summary(alt),
-        "scenario": metrics,
-        "both_pass": (
-            reference["test_exit_code"] == 0
-            and alt["test_exit_code"] == 0
-            and reference["rubric"]["total_score"] == 100
-            and alt["rubric"]["total_score"] == 100
-        ),
-    }
-    (AUDIT / "dual_solution_report.json").write_text(
-        json.dumps(dual, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        reference = (ROOT / "solution" / "reference.patch").read_text(
+            encoding="utf-8")
+        alternative = (ROOT / "solution" / "alt_impl.patch").read_text(
+            encoding="utf-8")
+        dual = {
+            "reference_patch_bytes": len(reference.encode("utf-8")),
+            "alt_patch_bytes": len(alternative.encode("utf-8")),
+            "similarity": round(
+                SequenceMatcher(None, reference, alternative).ratio(), 4),
+            "oracle_rubric_total": reports["oracle"]["total_score"],
+            "alt_rubric_total": reports["alt"]["total_score"],
+            "nop_failed": nop.returncode != 0,
+            "controls_rejected": all(item[1] for item in controls),
+        }
+        (AUDIT / "dual_solution_report.json").write_text(
+            json.dumps(dual, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
+        (AUDIT / "rubric_report.json").write_text(
+            json.dumps(reports["oracle"], indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
 
-    scan = verify_all.compliance_scan(ROOT)
-    compliance_lines = [
-        "SPDX and compliance inventory",
-        "package license: MIT",
-        "runtime: Python 3.12.7 standard library only (PSF-2.0)",
-        "third party dependencies: none",
-        "copyleft components: none",
-        "imports observed: " + ", ".join(scan["imports"]),
-        "third party imports: " + (", ".join(scan["third_party_imports"])
-                                   or "none"),
-        "sensitive value hits: " + (", ".join(scan["sensitive_hits"])
-                                    or "none"),
-        "result: " + ("pass" if scan["ok"] else "fail"),
-        "",
-    ]
-    (AUDIT / "compliance_scan.txt").write_text(
-        "\n".join(compliance_lines), encoding="utf-8")
+        proc = va.run(
+            [sys.executable, "-B", "audit/compliance_scan.py"], ROOT)
+        (AUDIT / "compliance_scan.txt").write_text(
+            proc.stdout, encoding="utf-8")
 
-    fixture_digest = verify_all.fixture_hash(ROOT)
-    seed_digest = hashlib.sha256(
-        (ROOT / "environment" / "seed_messages.json").read_bytes()
-    ).hexdigest()
-    repro_lines = [
-        "fixture_canonical_sha256 " + fixture_digest,
-        "seed_messages_json_sha256 " + seed_digest,
-        "seed 22800 topics 3 messages 2400 virtual_span_seconds 7200",
-        "scope fixture and seed messages only, not starter sources",
-        "shipped files including the unpatched starter are sealed in",
-        "audit/SHA256SUMS; applying solution/reference.patch or",
-        "solution/alt_impl.patch changes starter/app by design, so",
-        "patched starter hashes differ from the sealed shipped hashes",
-        "",
-    ]
-    (AUDIT / "repro_hashes.txt").write_text(
-        "\n".join(repro_lines), encoding="utf-8")
+        sys.path.insert(0, str(ROOT / "environment"))
+        import channel_sim  # noqa: E402
 
-    print(json.dumps({
-        "nop": variant_summary(nop),
-        "reference": variant_summary(reference),
-        "alternative": variant_summary(alt),
-        "controls_rejected": calibration["all_rejected"],
-        "scenario": metrics,
-    }, indent=2, sort_keys=True))
+        fixture = channel_sim.fixture_bytes()
+        seed_file = (ROOT / "environment" / "seed_messages.json").read_bytes()
+        repro = [
+            "fixture_sha256=" + hashlib.sha256(fixture).hexdigest(),
+            "seed_file_sha256=" + hashlib.sha256(seed_file).hexdigest(),
+            "scope: fixture and seed messages only, not starter sources",
+            "shipped files including the unpatched starter are sealed",
+            "in audit/SHA256SUMS; solution patches change starter/app",
+            "by design, so a patched starter hash differs from the",
+            "sealed shipped hash and that is expected, not drift",
+        ]
+        (AUDIT / "repro_hashes.txt").write_text(
+            "\n".join(repro) + "\n", encoding="utf-8")
+    print("evidence regenerated")
     return 0
 
 

@@ -22,6 +22,8 @@ def main() -> int:
             continue
         if ".git" in path.parts or "__pycache__" in path.parts:
             continue
+        if relative == ".gitignore" or ".ruff_cache" in path.parts:
+            continue
         if path.suffix == ".pyc":
             continue
         digest = hashlib.sha256(path.read_bytes()).hexdigest()

@@ -1,21 +1,116 @@
 services:
-  verify:
+  db:
+    image: postgres:16.4-alpine
+    environment:
+      POSTGRES_DB: relay
+      POSTGRES_USER: relay
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - ./environment/db/init:/docker-entrypoint-initdb.d:ro
+      - relay_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U relay -d relay"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    networks:
+      - relay_internal
+
+  cache:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    networks:
+      - relay_internal
+
+  api:
     build:
       context: .
       dockerfile: Dockerfile
-    network_mode: none
-    command: ["sh", "audit/verify_all.sh"]
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: relay
+      PGUSER: relay
+      REDIS_HOST: cache
+      REDIS_PORT: "6379"
+      API_HOST: "0.0.0.0"
+      API_PORT: "8080"
+    command: ["python3", "-m", "relay_service", "serve"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 2s
+      timeout: 4s
+      retries: 15
+    networks:
+      - relay_internal
+
   solve:
     build:
       context: .
       dockerfile: Dockerfile
-    network_mode: none
-    # The solve service only mounts the starter workspace, the task
-    # environment, the solution directory, and the instruction.
-    # Tests, grader, and audit artifacts stay unmounted.
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
     volumes:
       - ./starter:/workspace/starter
       - ./environment:/workspace/environment
-      - ./solution:/workspace/solution
       - ./instruction.md:/workspace/instruction.md:ro
-    command: ["sh", "solution/solve.sh"]
+      - ./requirements.lock:/workspace/requirements.lock:ro
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: relay
+      PGUSER: relay
+      REDIS_HOST: cache
+      REDIS_PORT: "6379"
+    command: ["python3", "-m", "relay_service", "workload"]
+    networks:
+      - relay_internal
+
+  verify:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+    environment:
+      PGHOST: db
+      PGPORT: "5432"
+      PGDATABASE: relay
+      PGUSER: relay
+      REDIS_HOST: cache
+      REDIS_PORT: "6379"
+      API_BASE_URL: http://api:8080
+      REQUIRE_LIVE_INFRA: "1"
+      PYTHONPATH: /workspace/starter:/workspace/service
+    command: ["python3", "-B", "audit/live_verify.py"]
+    networks:
+      - relay_internal
+
+volumes:
+  relay_pgdata:
+
+networks:
+  relay_internal:
+    driver: bridge
+    internal: true
