@@ -10,17 +10,19 @@
 - runner: live_docker_compose
 - verify_rc: 1
 - tail:
-ice_publish_poll_ack_mirrors_events)
+t_service_publish_poll_ack_mirrors_events (tests.test_live_integration.LiveIntegrationTest.test_service_publish_poll_ack_mirrors_events)
 ----------------------------------------------------------------------
 Traceback (most recent call last):
   File "/workspace/tests/test_live_integration.py", line 84, in test_service_publish_poll_ack_mirrors_events
     self.assertNotIn(prefix + "b", got)
-AssertionError: 'svc-aee85cc8-b' unexpectedly found in ['svc-aee85cc8-a', 'svc-aee85cc8-b']
+AssertionError: 'svc-d9274651-b' unexpectedly found in ['svc-d9274651-a', 'svc-d9274651-b']
 
 ----------------------------------------------------------------------
-Ran 51 tests in 4.102s
+Ran 51 tests in 9.686s
 
 FAILED (failures=25)
+--- STDOUT ---
+live_verify: FAIL
 
 ## Oracle Reference Solution
 - runner: live_docker_compose
@@ -30,38 +32,42 @@ FAILED (failures=25)
 5
 - live_redis_proof:
 2
-total_commands_processed:35
-keyspace_hits:2
-keyspace_misses:4
+total_commands_processed:44
+keyspace_hits:3
+keyspace_misses:5
 - tail:
-ng 
- Container v3live22800oracle-db-1 Waiting 
- Container v3live22800oracle-cache-1 Waiting 
- Container v3live22800oracle-api-1 Healthy 
- Container v3live22800oracle-db-1 Healthy 
+db-1 Healthy 
  Container v3live22800oracle-cache-1 Healthy 
- Container v3live22800oracle-verify-run-6574f3dad69a Creating 
- Container v3live22800oracle-verify-run-6574f3dad69a Created 
+ Container v3live22800oracle-cache-1 Waiting 
+ Container v3live22800oracle-api-1 Waiting 
+ Container v3live22800oracle-db-1 Waiting 
+ Container v3live22800oracle-db-1 Healthy 
+ Container v3live22800oracle-api-1 Healthy 
+ Container v3live22800oracle-cache-1 Healthy 
+ Container v3live22800oracle-verify-run-520550a7059f Creating 
+ Container v3live22800oracle-verify-run-520550a7059f Created 
 ...................................................
 ----------------------------------------------------------------------
-Ran 51 tests in 3.454s
+Ran 51 tests in 6.680s
 
 OK
+--- STDOUT ---
+live_verify: PASS
 
 ## Alternative Independent Solution
 - runner: live_docker_compose
 - verify_rc: 0
 - tail:
-e22800alt-api-1 Waiting 
- Container v3live22800alt-db-1 Waiting 
- Container v3live22800alt-cache-1 Waiting 
- Container v3live22800alt-api-1 Healthy 
- Container v3live22800alt-cache-1 Healthy 
- Container v3live22800alt-db-1 Healthy 
- Container v3live22800alt-verify-run-b63adf565ad2 Creating 
- Container v3live22800alt-verify-run-b63adf565ad2 Created 
-...................................................
+ ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmplp21m3h3/ledger.json' mode='a' encoding='utf-8'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+.../usr/local/lib/python3.12/unittest/case.py:589: ResourceWarning: unclosed file <_io.TextIOWrapper name='/tmp/tmpg3j8koy1/ledger.json' mode='a' encoding='utf-8'>
+  if method() is not None:
+ResourceWarning: Enable tracemalloc to get the object allocation traceback
+....................
 ----------------------------------------------------------------------
-Ran 51 tests in 3.327s
+Ran 51 tests in 6.532s
 
 OK
+--- STDOUT ---
+live_verify: PASS
