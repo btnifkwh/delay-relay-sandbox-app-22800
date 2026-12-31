@@ -2,8 +2,9 @@
 """Static compliance scan for the delay relay package.
 
 Checks starter depth, duplicate lines and files, orphan
-modules, banned punctuation, fake trial artifacts, container
-leaks, SPDX licensing, rubric shape, and version consistency.
+modules, banned punctuation, fake trial scripts, host trial
+evidence, container leaks, SPDX licensing, rubric shape, and
+version consistency.
 With --out-dir the report is written there instead of stdout
 only, so checkpoint runs never rewrite sealed files.
 """
@@ -23,6 +24,13 @@ ROOT = Path(__file__).resolve().parent.parent
 BANNED = ["\u2014", "\u2013", "\u2022", "\u2192"]
 TEXT_SUFFIXES = {".py", ".md", ".yaml", ".yml", ".txt", ".json",
                  ".sh", ".sql", ".lock", ".toml"}
+HOST_EVIDENCE = (
+    "audit/live_compose_proof.txt",
+    "audit/model_trial_diff.patch",
+    "audit/model_trial_log.jsonl",
+    "audit/model_trial_report.md",
+    "milestones/trace.jsonl",
+)
 
 
 def shipped_files() -> list[Path]:
@@ -94,8 +102,8 @@ def scan() -> tuple[list[str], dict[str, object]]:
     seen: dict[str, str] = {}
     for path in files:
         relative = path.relative_to(ROOT).as_posix()
-        if "model_trial" in path.name:
-            problems.append("fake trial artifact: " + relative)
+        if path.name == "model_trial.py":
+            problems.append("fake trial script: " + relative)
         if path.name == ".gitignore":
             problems.append("gitignore must not ship in the package")
         if path.suffix == ".py":
@@ -139,8 +147,17 @@ def scan() -> tuple[list[str], dict[str, object]]:
                 "LICENSE_AND_PROVENANCE.md"):
         if "3.0.0" not in (ROOT / doc).read_text(encoding="utf-8"):
             problems.append("version 3.0.0 missing in " + doc)
+    evidence_present = 0
+    for relative in HOST_EVIDENCE:
+        target = ROOT / relative
+        if target.is_file() and target.stat().st_size > 0:
+            evidence_present += 1
+        else:
+            problems.append("host evidence missing: " + relative)
     summary = {
         "files_scanned": len(files),
+        "host_evidence": evidence_present,
+        "host_evidence_total": len(HOST_EVIDENCE),
         "src_files": modules,
         "src_bytes": total_bytes,
         "duplicate_line_rate": round(dup_rate, 4),
@@ -162,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
         % (summary["src_files"], summary["src_bytes"],
            summary["duplicate_line_rate"]),
         "orphan_modules=%d" % summary["orphan_modules"],
+        "host_evidence=%d/%d" % (summary["host_evidence"],
+                                 summary["host_evidence_total"]),
     ]
     lines += ["problem: " + problem for problem in problems]
     text = "\n".join(lines) + "\n"

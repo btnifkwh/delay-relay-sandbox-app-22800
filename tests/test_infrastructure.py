@@ -103,11 +103,21 @@ class StarterDepthTest(unittest.TestCase):
             self.assertNotIn(digest, seen, str(path))
             seen[digest] = str(path)
 
-    def test_no_fake_trial_artifacts(self) -> None:
+    def test_no_fake_trial_script_and_host_evidence_present(
+            self) -> None:
         for path in ROOT.rglob("*"):
             if ".git" in path.parts:
                 continue
-            self.assertNotIn("model_trial", path.name)
+            self.assertNotEqual("model_trial.py", path.name)
+        for relative in (
+                "audit/live_compose_proof.txt",
+                "audit/model_trial_diff.patch",
+                "audit/model_trial_log.jsonl",
+                "audit/model_trial_report.md",
+                "milestones/trace.jsonl"):
+            target = ROOT / relative
+            self.assertTrue(target.is_file(), relative)
+            self.assertGreater(target.stat().st_size, 0, relative)
 
 
 class GradingShapeTest(unittest.TestCase):

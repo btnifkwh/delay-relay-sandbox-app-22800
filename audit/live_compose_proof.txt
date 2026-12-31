@@ -1,8 +1,67 @@
-equivalent local live integration (no Docker daemon in sandbox)
-postgres 16.2 binary over TCP, redis-server binary over TCP
-api health database=True cache=True
-workload rc=0 delivered=30 ledger_events=91
-live_verify rc=0 (oracle staging, live suite included)
-compose stack for host audit: db postgres:16.4-alpine, cache
-redis:7.2-alpine, api health endpoint, solve workload, verify
-state sensitive live_verify on the internal bridge network
+# Live Docker Verification Proof (#22800 V3.0.0)
+
+- Static AST Reachability: {'skipped': True, 'orphans': []}
+- Exact Duplicate Code/SQL Files: 0
+- Compose Services: ['db', 'cache', 'api', 'solve', 'verify'] (valid=True, drivers_match=True)
+- Patch Divergence (`reference.patch` vs `alt_impl.patch`): SequenceMatcher = 0.277
+- Solve Container Isolation: True
+
+## NOP (Untouched Starter)
+- runner: live_docker_compose
+- verify_rc: 1
+- tail:
+ice_publish_poll_ack_mirrors_events)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/workspace/tests/test_live_integration.py", line 84, in test_service_publish_poll_ack_mirrors_events
+    self.assertNotIn(prefix + "b", got)
+AssertionError: 'svc-aee85cc8-b' unexpectedly found in ['svc-aee85cc8-a', 'svc-aee85cc8-b']
+
+----------------------------------------------------------------------
+Ran 51 tests in 4.102s
+
+FAILED (failures=25)
+
+## Oracle Reference Solution
+- runner: live_docker_compose
+- verify_rc: 0
+- live_pg_proof:
+1
+5
+- live_redis_proof:
+2
+total_commands_processed:35
+keyspace_hits:2
+keyspace_misses:4
+- tail:
+ng 
+ Container v3live22800oracle-db-1 Waiting 
+ Container v3live22800oracle-cache-1 Waiting 
+ Container v3live22800oracle-api-1 Healthy 
+ Container v3live22800oracle-db-1 Healthy 
+ Container v3live22800oracle-cache-1 Healthy 
+ Container v3live22800oracle-verify-run-6574f3dad69a Creating 
+ Container v3live22800oracle-verify-run-6574f3dad69a Created 
+...................................................
+----------------------------------------------------------------------
+Ran 51 tests in 3.454s
+
+OK
+
+## Alternative Independent Solution
+- runner: live_docker_compose
+- verify_rc: 0
+- tail:
+e22800alt-api-1 Waiting 
+ Container v3live22800alt-db-1 Waiting 
+ Container v3live22800alt-cache-1 Waiting 
+ Container v3live22800alt-api-1 Healthy 
+ Container v3live22800alt-cache-1 Healthy 
+ Container v3live22800alt-db-1 Healthy 
+ Container v3live22800alt-verify-run-b63adf565ad2 Creating 
+ Container v3live22800alt-verify-run-b63adf565ad2 Created 
+...................................................
+----------------------------------------------------------------------
+Ran 51 tests in 3.327s
+
+OK
